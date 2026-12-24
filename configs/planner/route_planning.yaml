@@ -1,0 +1,175 @@
+
+gpu: -1
+expansion_topk: 50
+iterations: 10
+max_depth: 6
+stocks: 
+  Zinc_Fix-stock: "../data/stocks/zinc_stock_2021_10_3_canonical_smiles_total_10312151_add_8546.csv"
+  RetroStar-stock: "../data/stocks/origin_dict.csv"
+  PaRotes_n1-stock: "../data/stocks/n1-stock.csv"
+  PaRotes_n5-stock: "../data/stocks/n5-stock.csv"
+  BioNav-stock: "../data/stocks/bionav_all_building_block.csv"
+stock_limit_dict:
+  num_C: [0, 999]
+  num_O: [0, 999]
+  num_N: [0, 999]
+exclude_target: true
+search_strategy: "MCTS_STAR"
+keep_search: true
+
+
+memory_enabled: false
+memory_path: null
+memory_candidate_weight: 0.10
+memory_min_observations: 1
+memory_top_k_increment: 10
+memory_max_top_k: 50
+local_repair_enabled: false
+local_repair_max_top_k: 100
+local_repair_rank_scale: 1.0
+local_repair_retry_growth: 1.5
+local_repair_min_increment: 2
+local_repair_max_attempts_per_node: 1
+local_repair_max_total_repairs: 10
+local_repair_root: true
+
+
+
+database_enabled: false
+database_path: null
+database_top_k: 20
+hybrid_candidate_beam_width: 40
+respect_reaction_direction: true
+candidate_fusion_enabled: false
+candidate_fusion_beam_width: 50
+candidate_fusion_method: noisy_or
+candidate_fusion_consensus_bonus: 0.05
+candidate_fusion_top1_safe: false
+candidate_fusion_anchor_model: null
+candidate_fusion_top1_tie_epsilon: 1.0e-6
+candidate_validation_mode: "off"
+candidate_validation_threshold: 0.30
+
+allow_unknown_direction: true
+source_aware_selection: true
+mcts_exploration_constant: 1.4
+mcts_epsilon: 0.10
+mcts_random_seed: 100
+
+
+one_step_model_configs:
+
+
+
+
+
+
+  graph_template_models:
+    uspto_full:
+      graph_checkpoint_path: "../models/backbones/graph_template_predictor/graph_template_predictor/model/train_all_model/uspto_full_graph_template_classifier.ckpt"
+      graph_template_data_dir: "../models/backbones/graph_template_predictor/graph_template_predictor/data/raw"
+      weight: 1.0
+
+
+
+
+
+
+
+  structure_sequence_models:
+    biochemical_precursors:
+      project_root: "models/structure_sequence"
+      model_path: "structure_aware_transformer/checkpoints/biochemical_precursors/biochemical_precursor_transformer.pt"
+      worker_script: "scripts/sequence_inference_worker.py"
+      conda_env: "structure_sequence_env"
+      gpu: 0
+      beam_size: 50
+      max_top_k: 50
+      augmentation: 10
+      batch_size: 64
+      weight: 1.0
+
+  sequence_ensemble_models:
+    bionav_one_step:
+      model_path:
+      - ../models/backbones/onmt/checkpoints/np-like/model_step_30000.pt
+      - ../models/backbones/onmt/checkpoints/np-like/model_step_50000.pt
+      - ../models/backbones/onmt/checkpoints/np-like/model_step_80000.pt
+      - ../models/backbones/onmt/checkpoints/np-like/model_step_100000.pt
+      beam_size: 20
+      weight: 1.0
+
+  hosted_template_models:
+    pistachio:
+      state_name: pistachio
+      weight: 1.0
+    pistachio_ringbreaker:
+      state_name: pistachio_ringbreaker
+      weight: 1.0
+    reaxys:
+      state_name: reaxys
+      weight: 1.0
+    bkms_metabolic:
+      state_name: bkms_metabolic
+      weight: 1.0
+    reaxys_biocatalysis:
+      state_name: reaxys_biocatalysis
+      weight: 1.0
+
+
+
+use_filter: false
+value_mode: "depth"
+value_model_path: null
+sequence_cost_checkpoint: "models/structure_sequence/value_guided_search/saved_model/biochemical_route_cost.pt"
+
+filter_path: "../models/backbones/rxn_filter/rxn_filter/model/filter_model_20250604_232451_state.pt"
+keep_score: true
+
+use_value_fn: false
+n_layers: 1
+fp_dim: 2048
+latent_dim: 128
+value_fn_save_folder: "../models/backbones/value_function/value_function/depth_model_save_folder/download_model"
+value_model: "filter_train_data_maxDepth_data_dic_2022-01-15_18h-56m-34s.pkl"
+
+use_depth_value_fn: true
+depth_value_latent_dim: 256
+depth_output_dim: 10
+
+pred_condition: true
+condition_config:
+  rcr:
+    info_path: "../models/backbones/condition_predictor/condition_predictor/data"
+    weights_path: "../models/backbones/condition_predictor/condition_predictor/data/dict_weights.npy"
+    topk: 3
+    model_name: 'rcr'
+  parrot: 
+    topk: 3
+    model_name: 'parrot'
+
+
+organic_enzyme_rxn_classification: true
+organic_enzyme_rxn_classifier_config:
+  checkpoint_path: "../models/backbones/organic_enzyme_rxn_classifier/organic_enzyme_rxn_classifier/checkpoints/unbalance_organic_enzyme_classification"
+
+enzyme_assign: true
+enzyme_rxn_classifier_config:
+  checkpoint_path: "../models/backbones/organic_enzyme_rxn_classifier/organic_enzyme_rxn_classifier/checkpoints/ecreact_classification"
+  topk: 3
+
+
+
+
+
+easifa_config:
+  checkpoint_path: "../models/backbones/easifa/easifa/checkpoints/enzyme_site_type_predition_model/train_in_uniprot_ecreact_cluster_split_merge_dataset_all_limit_3_at_2023-12-19-16-06-42/global_step_284000"
+
+pathway_ranking_config:
+  depth_based_ranker: "depth_based_ranker"
+  tree_lstm_ranker: "tree_lstm_ranker"
+
+
+viz: false
+viz_dir: "viz"
+output: "results/api_test"

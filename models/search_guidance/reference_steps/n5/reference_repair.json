@@ -1,0 +1,19 @@
+{
+  "schema_version": "chem-reference-step-repair-v1",
+  "base_top_k": 10,
+  "recommended_top_k": 40,
+  "max_top_k": 50,
+  "training": {
+    "objective": "smallest width retaining at least 98% of recoverable train misses",
+    "train_groups": 4000,
+    "initial_top10_misses": 199,
+    "recoverable_within_pool": 37,
+    "recovery_by_width": {
+      "20": 31,
+      "30": 36,
+      "40": 37,
+      "50": 37
+    },
+    "validation_groups": 1860
+  }
+}

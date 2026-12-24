@@ -1,0 +1,1079 @@
+import json
+import os
+import pickle
+import subprocess
+import time
+from condition_predictor.condition_model import NeuralNetContextRecommender
+import numpy as np
+from organic_enzyme_rxn_classifier.inference_api import EnzymeRXNClassifier, OrganicEnzymeRXNClassifier
+import requests
+from rxn_filter.filter_models import FilterModel, FilterPolicy
+import torch
+from collections import defaultdict
+from graph_template_predictor.template_network import GraphTemplateClassifier, GraphConvolutionTemplateNetwork, GraphConvolutionFingerprintNetwork, MessagePassingFingerprintNetwork, DirectedMessagePassingNetwork, DirectedGraphFingerprintNetwork
+import pandas as pd
+import logging
+from copy import deepcopy
+from pathlib import Path
+from rdkit import Chem
+from pandarallel import pandarallel
+from mlp_retrosyn.mlp_inference import MLPModel
+from onmt.bin.translate import load_model, run
+
+from route_planner.runtime.planning_helpers import canonicalize_smiles
+
+
+dirpath = os.path.dirname(os.path.abspath(__file__))
+
+import os
+import math
+import logging
+import gc
+from collections import defaultdict
+from pathlib import Path
+
+import pandas as pd
+from rdkit import Chem
+from pandarallel import pandarallel
+
+pandarallel.initialize(progress_bar=True, nb_workers=max(1, os.cpu_count() - 2))
+
+
+class FilteredStockLoader:
+    cache_memory_path = Path(__file__).resolve().parents[2] / "data" / "stocks" / "cache_memory"
+    cache_memory_path.mkdir(parents=True, exist_ok=True)
+    atom_types = ['C', 'O', 'N']
+    chunk_size = 1000000
+
+    def __init__(self, stock_config: dict = None):
+        self.stock_config = stock_config or {}
+        self.stock_names = list(self.stock_config.keys())
+
+        for stock_name in self.stock_names:
+            filename = self.stock_config[stock_name]
+            filename = str(Path(__file__).resolve().parent.parent / filename)
+            if not self._has_cached_chunks(filename):
+                logging.info(f"Preparing stock dataset from {filename}")
+                smiles_list = list(load_stock_molecules(filename))
+                self._save_chunked_properties(filename, smiles_list)
+                del smiles_list
+                gc.collect()
+
+    def __call__(self, filename: str, limit_dict: dict = None) -> set:
+        logging.info(f"Preparing stock dataset from {filename} with limit_dict: {limit_dict}")
+
+        if not self._has_cached_chunks(filename):
+            smiles_list = list(load_stock_molecules(filename))
+            self._save_chunked_properties(filename, smiles_list)
+
+        dfs = []
+        num_chunks = self._count_chunks(filename)   
+        for i in range(num_chunks):
+            logging.info(f"Loading chunk {i} from {filename} with {num_chunks} chunks")
+            chunk_path = self._get_chunk_path(filename, i)
+            if chunk_path.exists():
+                df = pd.read_pickle(chunk_path)
+                dfs.append(df)
+        df_all = pd.concat(dfs, ignore_index=True)
+        del dfs
+        gc.collect()
+
+        if limit_dict:
+            def selection(row):
+                for key, (low, high) in limit_dict.items():
+                    if not (low <= row[key] <= high):
+                        return False
+                return True
+            df_all = df_all[df_all.parallel_apply(selection, axis=1)]
+
+        result = set(df_all["smiles"].tolist())
+        del df_all
+        gc.collect()
+
+        logging.info(f"Stock dataset prepared from {filename} with {len(result)} molecules.")
+        return result
+
+    def _calculate_atoms_num(self, df: pd.DataFrame):
+        def calculate_atoms_num(smiles: str):
+            try:
+                atom_counts = defaultdict(int)
+                mol = Chem.MolFromSmiles(smiles)
+                if mol is None:
+                    raise ValueError("Invalid SMILES")
+                for atom in mol.GetAtoms():
+                    atom_counts[atom.GetSymbol()] += 1
+                return {atom: atom_counts.get(atom, 0) for atom in self.atom_types}
+            except Exception:
+                return {atom: 0 for atom in self.atom_types}
+
+        results = df["smiles"].parallel_apply(calculate_atoms_num)
+        for atom in self.atom_types:
+            df[f"num_{atom}"] = results.map(lambda d: d[atom])
+        return df
+
+    def _calculate_building_block_mol_property(self, df: pd.DataFrame):
+        return self._calculate_atoms_num(df)
+
+    def _save_chunked_properties(self, filename: str, smiles_list):
+        total = len(smiles_list)
+        num_chunks = math.ceil(total / self.chunk_size)
+        for i in range(num_chunks):
+            logging.info(f"Saving chunk {i} from {filename} with {num_chunks} chunks")
+            chunk_smiles = smiles_list[i * self.chunk_size:(i + 1) * self.chunk_size]
+            df = pd.DataFrame(chunk_smiles, columns=["smiles"])
+            df = self._calculate_building_block_mol_property(df)
+            df.to_pickle(self._get_chunk_path(filename, i))
+            del df
+            gc.collect()
+
+    def _get_chunk_path(self, filename: str, index: int) -> Path:
+        base = Path(filename).stem
+        return self.cache_memory_path / f"{base}_part{index}.pkl"
+
+    def _has_cached_chunks(self, filename: str) -> bool:
+        return self._get_chunk_path(filename, 0).exists()
+
+    def _count_chunks(self, filename: str) -> int:
+        base = Path(filename).stem
+        return len(list(self.cache_memory_path.glob(f"{base}_part*.pkl")))
+prepare_stock_dataset_using_filter = FilteredStockLoader()
+
+
+def load_stock_molecules(filename):
+
+
+    if filename[-3:] == 'csv':
+        try:
+            starting_mols = set(list(pd.read_csv(filename)['mol']))
+        except:
+            starting_mols = set(list(pd.read_csv(filename)['smiles']))
+    else:
+        assert filename[-3:] == 'pkl'
+        with open(filename, 'rb') as f:
+            starting_mols = pickle.load(f)
+
+
+    assert isinstance(starting_mols, set)
+    return starting_mols
+
+
+def load_filtered_stocks(filenames: list, limit_dict: dict = None):
+    starting_mols = set()
+    for filename in filenames:
+        starting_mols.update(prepare_stock_dataset_using_filter(filename, limit_dict))
+    return starting_mols
+
+
+def load_fingerprint_template_classifier(templates,
+                       model_dump,
+                       device=-1,
+                       use_filter=False,
+                       filter_path=None,
+                       keep_score=True):
+    logging.info('Templates: %s' % templates)
+    logging.info('Loading trained mlp model from %s' % model_dump)
+    one_step = MLPModel(model_dump,
+                        templates,
+                        device=device,
+                        use_filter=use_filter,
+                        filter_path=filter_path,
+                        keep_score=keep_score)
+    return one_step
+
+
+def load_graph_template_classifier(graph_template_data_dir,
+                           graph_checkpoint_path,
+                           device=-1,
+                           topk=10,
+                           use_filter=False,
+                           filter_path=None,
+                           keep_score=True):
+    template_rules, idx2rules = torch.load(
+        os.path.join(graph_template_data_dir, 'templates_index.pkl'))
+    fp_lindim, \
+    graph_lindim, \
+    use_gru, \
+    massage_depth = 512, 512, False, 3
+
+    graph_core = DirectedGraphFingerprintNetwork(mol_in_dim=107,
+                         out_dim=len(template_rules),
+                         dim=graph_lindim,
+                         b_in_dim=14,
+                         fp_lindim=fp_lindim,
+                         fp_dim=2048,
+                         use_gru=use_gru,
+                         massage_depth=massage_depth)
+    logging.info(f'Loding Graph Model From {graph_checkpoint_path}.')
+    checkpoint, _ = torch.load(graph_checkpoint_path,
+                               map_location=torch.device('cpu'))
+    graph_core.load_state_dict(checkpoint)
+    one_step = GraphTemplateClassifier(graph_model=graph_core,
+                          idx2rules=idx2rules,
+                          device=device,
+                          topk=topk,
+                          use_filter=use_filter,
+                          filter_path=filter_path,
+                          keep_score=keep_score)
+    return one_step
+
+
+def load_sequence_ensemble_predictor(model_path, beam_size, topk, device):
+
+    class OnmtRunWrapper:
+
+        def __init__(self, model_path, beam_size, topk, device) -> None:
+            self.opt, self.translator = load_model(
+                model_path=model_path,
+                beam_size=beam_size,
+                topk=topk,
+                device=int(str(device).split(':')[-1])
+                if str(device) != 'cpu' else -1,
+                tokenizer='char')
+
+        def run(self, target, topk=None):
+            results = run(self.translator, self.opt, target)
+            results = self._manual_rules_for_rxn_without_rdkit(target=target,
+                                                               result=results)
+            templates = [None for _ in range(len(results['scores']))]
+            results['template'] = templates
+            return results
+        
+        def _syntax_valid_filter(self, reactants, scores):
+            new_reactants, new_scores = map(list, zip(*[(reactant, score) for reactant, score in zip(reactants, scores) if reactant]))
+
+            return new_reactants, new_scores
+
+        def _manual_rules_for_rxn_without_rdkit(self, target, result):
+            reactants = result['reactants']
+            scores = result['scores']
+            
+            assert len(reactants) == len(scores)
+            reactants, scores = self._syntax_valid_filter(reactants, scores)
+
+            for i in range(len(reactants)):
+                reactant = reactants[i]
+
+                if "." in reactant or '*' in reactant:
+                    continue
+                if self._get_carbon_num_by_string(
+                        target) > 10 and self._get_carbon_num_by_string(
+                            reactant) < 3:
+                    scores[i] /= np.e**20
+
+            reactants, scores = self._resort_reactant_and_score(
+                reactants, scores)
+            result['reactants'] = reactants
+            result['scores'] = scores
+            return result
+
+        def _get_carbon_num_by_string(self, smi):
+            smi = smi.upper()
+            return smi.count('C')
+
+        def _resort_reactant_and_score(self, reactants, scores):
+            data = [(score, reactant)
+                    for score, reactant in zip(scores, reactants)]
+            data = sorted(data, key=lambda x: x[0], reverse=True)
+            scores = [each[0] for each in data]
+            reactants = [each[1] for each in data]
+            return reactants, scores
+
+    one_step = OnmtRunWrapper(model_path=model_path,
+                              beam_size=beam_size,
+                              device=device,
+                              topk=topk)
+    return one_step
+
+
+def load_template_service_predictor(state_name, topk):
+
+    class TemplateRelevanceWrapper:
+
+        def __init__(self, state_name='reaxys', topk=10) -> None:
+            self.state_name = state_name
+            self.url = f'http://retro_template_relevance:9410/predictions/{self.state_name}'
+            self.url_beta = f'http://localhost:9410/predictions/{self.state_name}'
+
+            self.headers = {'Content-Type': 'application/json'}
+
+            self.topk = topk
+            self.active_url = self.url
+
+
+            if not self._is_service_available():
+                self._initialize_service()
+
+        def _is_service_available(self):
+
+            if self._check_url(self.url):
+                self.active_url = self.url
+                return True
+
+            elif self._check_url(self.url_beta):
+                self.active_url = self.url_beta
+                return True
+            return False
+
+        def _check_url(self, url):
+            """检查指定 URL 是否可用"""
+            try:
+                response = requests.get(url,
+                                        timeout=5)
+                return response.status_code == 503
+            except requests.RequestException:
+                return False
+
+        def _initialize_service(self):
+
+            try:
+
+                subprocess.run(
+                    ["bash", "run_container.sh", "--only-run-backend"],
+                    cwd="../docker",
+                    check=True
+                )
+                print("Service initialization script executed successfully.")
+
+
+                time.sleep(10)
+
+            except subprocess.CalledProcessError as e:
+                print(f"Failed to start the service: {e}")
+                raise RuntimeError(
+                    f"Failed to start the service '{self.state_name}'.")
+
+
+            if not self._is_service_available():
+                raise RuntimeError(
+                    f"Failed to start the service '{self.state_name}'.")
+
+        def run(self, target, topk=None):
+            inputs = {
+                'smiles': [target],
+                'max_num_templates': self.topk if topk is None else topk,
+            }
+
+            data_json = json.dumps(inputs)
+            try:
+
+                response = requests.post(self.active_url,
+                                         headers=self.headers,
+                                         data=data_json)
+                response.raise_for_status()
+            except requests.RequestException:
+
+                if self.active_url == self.url and self._check_url(
+                        self.url_beta):
+                    self.active_url = self.url_beta
+                elif self.active_url == self.url_beta and self._check_url(
+                        self.url):
+                    self.active_url = self.url
+                else:
+                    raise RuntimeError(
+                        f"Both primary and backup services are unavailable.")
+
+
+                response = requests.post(self.active_url,
+                                         headers=self.headers,
+                                         data=data_json)
+                response.raise_for_status()
+
+            results = self._postprocess(response.json()[0])
+            return results
+
+        def _postprocess(self, outputs):
+            results = {
+                'reactants': outputs['reactants'],
+                'scores': outputs['scores'],
+                'template':
+                [x['reaction_smarts'] for x in outputs['templates']],
+            }
+            return results
+
+
+    return TemplateRelevanceWrapper(state_name=state_name, topk=topk)
+
+
+def load_tree_lstm_route_ranker():
+
+    class PathwayRankerWrapper:
+
+        def __init__(self) -> None:
+            self.url = "http://pathway_ranker:9681/pathway_ranker"
+            self.url_beta = "http://localhost:9681/pathway_ranker"
+
+            self.headers = {'Content-Type': 'application/json'}
+            self.active_url = self.url
+
+
+            if not self._is_service_available():
+                self._initialize_service()
+
+        def _is_service_available(self):
+
+            if self._check_url(self.url):
+                self.active_url = self.url
+                return True
+
+            elif self._check_url(self.url_beta):
+                self.active_url = self.url_beta
+                return True
+            return False
+
+        def _check_url(self, url):
+            """Check if a specific URL is available"""
+            try:
+                response = requests.get(url, timeout=5)
+                return response.status_code == 405
+            except requests.RequestException:
+                return False
+
+        def _initialize_service(self):
+
+            try:
+
+                subprocess.run(
+                    ["bash", "scripts/serve_cpu_in_docker.sh"],
+
+                    cwd=Path(__file__).resolve().parents[2] / "models" / "backbones" / "pathway_ranker",
+                    check=True
+                )
+                print("Service initialization script executed successfully.")
+
+
+                time.sleep(10)
+
+            except subprocess.CalledProcessError as e:
+                print(f"Failed to start the service: {e}")
+                raise RuntimeError("Failed to start the pathway ranker service.")
+
+
+            if not self._is_service_available():
+                raise RuntimeError("Failed to start the pathway ranker service.")
+        def _convert_route_format(self, data):
+            def parse_children(node):
+
+                new_children = []
+                for child in node.get("children", []):
+                    if child["type"] == "reaction":
+                        reaction_node = {
+                            "plausibility": 0.0,
+                            "template_score": 0.0,
+                            "num_examples": 0,
+                            "necessary_reagent": "",
+                            "is_reaction": True,
+                            "children": [],
+
+                        }
+                        reaction_node["children"].extend(parse_children(child))
+                        new_children.append(reaction_node)
+                    elif child["type"] == "mol":
+                        mol_node = {
+                            "smiles": child["smiles"],
+                            "as_reactant": 0,
+                            "as_product": 0,
+                            "is_chemical": True,
+                            "children": []
+                        }
+                        mol_node["children"].extend(parse_children(child))
+                        new_children.append(mol_node)
+                return new_children
+
+
+            root = {
+                "smiles": data["smiles"],
+                "as_reactant": 0,
+                "as_product": 0,
+                "is_chemical": True,
+                "children": []
+            }
+
+            root["children"] = parse_children(data)
+
+            return root
+
+        def _convert_routes_formate(self, dict_routes):
+            routes_for_ranking = {
+                'trees':[self._convert_route_format(route) for route in dict_routes]
+                }
+            return routes_for_ranking
+
+        def _requests_core(self, routes_for_ranking):
+            try:
+
+                response = requests.post(self.active_url,
+                                         headers=self.headers,
+                                         json=routes_for_ranking)
+                response.raise_for_status()
+            except requests.RequestException:
+
+                if self.active_url == self.url and self._check_url(self.url_beta):
+                    self.active_url = self.url_beta
+                elif self.active_url == self.url_beta and self._check_url(self.url):
+                    self.active_url = self.url
+                else:
+                    raise RuntimeError(
+                        "Both primary and backup services are unavailable.")
+
+
+                response = requests.post(self.active_url,
+                                         headers=self.headers,
+                                         json=routes_for_ranking)
+                response.raise_for_status()
+
+            return response.json()
+
+        def predict_from_json(self, synthesis_route_path:str):
+
+            with open(synthesis_route_path, 'r') as file:
+                dict_routes = json.load(file)
+            routes_for_ranking = self._convert_routes_formate(dict_routes)
+            response_data = self._requests_core(routes_for_ranking)
+            return response_data['results'][0]['scores'], response_data['results'][0]['encoded_trees'] 
+
+        def predict_from_list(self, dict_routes:list):
+            routes_for_ranking = self._convert_routes_formate(dict_routes)
+            response_data = self._requests_core(routes_for_ranking)
+            return response_data['results'][0]['scores'], response_data['results'][0]['encoded_trees']
+
+            
+
+
+    return PathwayRankerWrapper()
+
+def select_predictor_configs(model_names, one_step_model_configs):
+    selected_one_step_model_configs = []
+    selected_model_subnames = []
+    selected_one_step_model_types = []
+    for selected_model_name in model_names:
+        one_step_model_type, model_subname = selected_model_name.split('.')
+        assert one_step_model_type in [
+            'fingerprint_template_models', 'graph_template_models', 'sequence_ensemble_models',
+            'hosted_template_models', 'structure_sequence_models'
+        ]
+        cur_config = one_step_model_configs[one_step_model_type][model_subname]
+        cur_config['model_full_name'] = selected_model_name
+        selected_one_step_model_configs.append(cur_config)
+        selected_model_subnames.append(model_subname)
+        selected_one_step_model_types.append(one_step_model_type)
+        logging.info(f'Selected One Step Model: {selected_model_name}')
+    return selected_one_step_model_configs, selected_model_subnames, selected_one_step_model_types
+
+def resolve_predictor_paths(selected_one_step_model_types, selected_one_step_model_configs):
+    handled_selected_one_step_model_configs = []
+    for selected_one_step_model_type, selected_one_step_model_config in zip(
+            selected_one_step_model_types,
+            selected_one_step_model_configs):
+        if selected_one_step_model_type == 'fingerprint_template_models':
+            selected_one_step_model_config['mlp_templates'] = os.path.abspath(os.path.join(
+                dirpath, 
+                '..',
+                selected_one_step_model_config['mlp_templates']))
+            selected_one_step_model_config[
+                'mlp_model_dump'] = os.path.abspath(os.path.join(
+                    dirpath,
+                    '..',
+                    selected_one_step_model_config['mlp_model_dump']))
+        elif selected_one_step_model_type == 'graph_template_models':
+            selected_one_step_model_config[
+                'graph_template_data_dir'] = os.path.abspath(os.path.join(
+                    dirpath,
+                    '..',
+                    selected_one_step_model_config['graph_template_data_dir']))
+            selected_one_step_model_config[
+                'graph_checkpoint_path'] = os.path.abspath(os.path.join(
+                    dirpath,
+                    '..',
+                    selected_one_step_model_config['graph_checkpoint_path']))
+        elif selected_one_step_model_type == 'sequence_ensemble_models':
+            selected_one_step_model_config['model_path'] = [
+                os.path.abspath(os.path.join(dirpath, '..', x))
+                for x in selected_one_step_model_config['model_path']
+            ]
+        elif selected_one_step_model_type == 'hosted_template_models':
+            pass
+        elif selected_one_step_model_type == 'structure_sequence_models':
+            bundle_root = Path(dirpath).resolve().parents[1]
+            project_root = bundle_root / Path(
+                selected_one_step_model_config['project_root']
+            ).expanduser()
+            selected_one_step_model_config['project_root'] = str(project_root.resolve())
+            model_path = Path(selected_one_step_model_config['model_path']).expanduser()
+            if not model_path.is_absolute():
+                model_path = project_root / model_path
+            selected_one_step_model_config['model_path'] = str(model_path.resolve())
+            worker_script = Path(selected_one_step_model_config['worker_script']).expanduser()
+            if not worker_script.is_absolute():
+                worker_script = bundle_root / worker_script
+            selected_one_step_model_config['worker_script'] = str(worker_script.resolve())
+        else:
+            raise ValueError()
+        handled_selected_one_step_model_configs.append(
+            selected_one_step_model_config)
+    return handled_selected_one_step_model_configs
+
+
+def build_precursor_predictor(
+    one_step_model_type,
+    model_configs,
+    expansion_topk,
+    device=-1,
+    use_filter=False,
+    filter_path=None,
+    keep_score=True,
+):
+
+    if one_step_model_type == 'fingerprint_template_models':
+
+        templates = model_configs['mlp_templates']
+        mlp_model_dump = model_configs['mlp_model_dump']
+
+        logging.info('Using MLP Model')
+        logging.info('Templates: %s' % templates)
+        logging.info('Loading trained mlp model from %s' % mlp_model_dump)
+
+
+
+        one_step = load_fingerprint_template_classifier(templates=templates,
+                                      model_dump=mlp_model_dump,
+                                      device=device,
+                                      use_filter=use_filter,
+                                      keep_score=keep_score,
+                                      filter_path=filter_path)
+
+    elif one_step_model_type == 'graph_template_models':
+
+
+        graph_template_data_dir = model_configs['graph_template_data_dir']
+        graph_checkpoint_path = model_configs['graph_checkpoint_path']
+        logging.info('Using graph template classifier Model.')
+        logging.info('Templates: %s' %
+                     os.path.join(graph_template_data_dir, 'templates_index.pkl'))
+
+        one_step = load_graph_template_classifier(
+            graph_template_data_dir=graph_template_data_dir,
+            graph_checkpoint_path=graph_checkpoint_path,
+            device=device,
+            topk=expansion_topk,
+            keep_score=keep_score,
+            filter_path=filter_path,
+            use_filter=use_filter)
+
+    elif one_step_model_type == 'sequence_ensemble_models':
+
+        model_path = model_configs['model_path']
+        beam_size = model_configs['beam_size']
+        logging.info('Using Onmt Model')
+        logging.info('Model Path: %s' % model_path)
+
+        one_step = load_sequence_ensemble_predictor(model_path=model_path,
+                                       beam_size=beam_size,
+                                       topk=expansion_topk,
+                                       device=device)
+
+    elif one_step_model_type == 'hosted_template_models':
+        logging.info('Using MIT template relevance')
+
+        one_step = load_template_service_predictor(
+            state_name=model_configs['state_name'], topk=expansion_topk)
+
+    elif one_step_model_type == 'structure_sequence_models':
+        from route_planner.planning_tools.sequence_predictor_process import StructureSequenceProcessPredictor
+
+        logging.info('Using the isolated structure-aware sequence predictor')
+        logging.info('Model Path: %s' % model_configs['model_path'])
+        one_step = StructureSequenceProcessPredictor(
+            project_root=model_configs['project_root'],
+            model_path=model_configs['model_path'],
+            worker_script=model_configs['worker_script'],
+            conda_env=model_configs.get('conda_env', 'structure_sequence_env'),
+            conda_executable=model_configs.get('conda_executable', 'conda'),
+            gpu=int(model_configs.get('gpu', 0)),
+            beam_size=int(model_configs.get('beam_size', expansion_topk)),
+            max_top_k=max(
+                int(model_configs.get('max_top_k', expansion_topk)),
+                int(expansion_topk),
+            ),
+            augmentation=int(model_configs.get('augmentation', 10)),
+            batch_size=int(model_configs.get('batch_size', 64)),
+            seed=int(model_configs.get('seed', 2024)),
+            startup_timeout=float(model_configs.get('startup_timeout', 180.0)),
+            request_timeout=float(model_configs.get('request_timeout', 180.0)),
+        )
+
+    else:
+        raise ValueError
+
+    return one_step
+
+
+def build_predictor_ensemble(model_configs, one_step_model_types,
+                              expansion_topk, device, use_filter, keep_score,
+                              filter_path, weights=None,
+                              fusion_enabled=False,
+                              fusion_beam_width=50,
+                              fusion_consensus_bonus=0.05,
+                              fusion_top1_safe=False,
+                              fusion_anchor_model=None,
+                              fusion_top1_tie_epsilon=1.0e-6,
+                              fusion_method="noisy_or"):
+
+    if fusion_enabled:
+        from route_planner.planning_tools.precursor_fusion import PrecursorPredictionFusion
+
+        models = {}
+        model_weights = {}
+        actual_weights = weights if weights is not None else [1.0] * len(model_configs)
+        for current_config, model_type, weight in zip(
+                model_configs, one_step_model_types, actual_weights):
+            full_name = current_config['model_full_name']
+            models[full_name] = build_precursor_predictor(
+                one_step_model_type=model_type,
+                model_configs=current_config,
+                expansion_topk=expansion_topk,
+                device=device,
+                use_filter=use_filter,
+                keep_score=keep_score,
+                filter_path=filter_path,
+            )
+            model_weights[full_name] = float(weight)
+        return PrecursorPredictionFusion(
+            models,
+            weights=model_weights,
+            candidate_beam_width=fusion_beam_width,
+            consensus_bonus=fusion_consensus_bonus,
+            fusion_method=fusion_method,
+            top1_safe_enabled=fusion_top1_safe,
+            top1_anchor_model=fusion_anchor_model,
+            top1_tie_epsilon=fusion_top1_tie_epsilon,
+        )
+
+    class MultiOneStepRunWrapper():
+
+        def __init__(self,
+                     singe_step_model_configs,
+                     one_step_model_types,
+                     expansion_topk,
+                     device=device,
+                     use_filter=use_filter,
+                     keep_score=keep_score,
+                     filter_path=filter_path,
+                     weights=weights) -> None:
+
+            self.one_step_models = dict()
+            self.weights = weights if weights is not None else [1.0] * len(singe_step_model_configs)
+            for model_configs, model_type in zip(singe_step_model_configs,
+                                                 one_step_model_types):
+                if model_configs['model_full_name']=='sequence_ensemble_models.bionav_one_step':
+                    print()
+                    pass
+                try:
+                    one_step = build_precursor_predictor(one_step_model_type=model_type,
+                                                model_configs=model_configs,
+                                                expansion_topk=expansion_topk,
+                                                device=device,
+                                                use_filter=use_filter,
+                                                keep_score=keep_score,
+                                                filter_path=filter_path)
+                    
+                    self.one_step_models[model_configs['model_full_name']] = one_step
+                except Exception as e:
+                    print(e)
+                    print(model_configs['model_full_name'])
+                    
+
+        def run(self, target, topk=None, select_models=None):
+            multi_one_step_results = defaultdict(list)
+            for model_full_name, weight in zip(self.one_step_models, self.weights):
+                if select_models is not None:
+                    if model_full_name not in select_models:
+                        continue
+                one_step = self.one_step_models[model_full_name]
+                results = one_step.run(target, topk=topk)
+                if model_full_name.split('.')[0] == 'sequence_ensemble_models':
+                    results['costs'] = (0.0 - np.log(
+                        np.clip(np.array(results['scores']) * weight, 0, 1.0))) 
+                else:
+                    results['costs'] = (0.0 - np.log(
+                        np.clip(np.array(results['scores']) * weight, 1e-3, 1.0)))
+                results['model_full_name'] = [model_full_name for _ in range(len(results['reactants']))]
+                results['weight'] = [weight for _ in range(len(results['reactants']))]
+                for k in results:
+                    multi_one_step_results[k].extend(results[k])
+
+
+            return multi_one_step_results
+
+    one_step = MultiOneStepRunWrapper(
+        singe_step_model_configs=model_configs,
+        expansion_topk=expansion_topk,
+        one_step_model_types=one_step_model_types,
+        device=device,
+        use_filter=use_filter,
+        keep_score=keep_score,
+        filter_path=filter_path,
+        weights=weights)
+    return one_step
+
+
+def build_route_search(one_step,
+                            starting_mols,
+                            expansion_topk,
+                            value_fn,
+                            iterations,
+                            max_depth,
+                            exclude_target=True,
+                            viz=False,
+                            viz_dir=None,
+                            search_strategy='DFS',
+                            keep_search=False,
+                            memory_enabled=False,
+                            memory_path=None,
+                            memory_candidate_weight=0.10,
+                            memory_min_observations=1,
+                            memory_top_k_increment=10,
+                            memory_max_top_k=50,
+                            memory_ranker_checkpoint=None,
+                            memory_online_enabled=True,
+                            local_repair_enabled=False,
+                            local_repair_mode=None,
+                            local_repair_checkpoint=None,
+                            local_repair_max_top_k=None,
+                            local_repair_rank_scale=1.0,
+                            local_repair_retry_growth=1.5,
+                            local_repair_min_increment=2,
+                            local_repair_max_attempts_per_node=1,
+                            local_repair_max_total_repairs=10,
+                            local_repair_root=True,
+                            max_candidate_queries=None,
+                            database_enabled=False,
+                            database_path=None,
+                            database_top_k=20,
+                            hybrid_candidate_beam_width=40,
+                            respect_reaction_direction=True,
+                            allow_unknown_direction=True,
+                            source_aware_selection=True,
+                            mcts_exploration_constant=1.4,
+                            mcts_epsilon=0.10,
+                            mcts_random_seed=100,
+                            repair_action_selector=None,
+                            candidate_validation_mode='off',
+                            candidate_validation_threshold=0.30,
+                            candidate_forward_predictor=None,
+                            source_aware_active=None):
+
+    from route_planner.planning_tools.search_session import RouteSearchSession
+    from route_planner.planning_tools.catalog_expansion import ModelAndCatalogExpansion
+    from route_planner.search.mcts_star.route_search import search_mcts_star_routes
+
+    if database_enabled:
+        one_step = ModelAndCatalogExpansion(
+            one_step,
+            starting_mols=starting_mols,
+            database_path=database_path,
+            database_top_k=database_top_k,
+            candidate_beam_width=hybrid_candidate_beam_width,
+            respect_reaction_direction=respect_reaction_direction,
+            allow_unknown_direction=allow_unknown_direction,
+        )
+
+    if candidate_validation_mode != 'off':
+        from route_planner.planning_tools.precursor_validation import PrecursorCandidateValidator
+
+        one_step = PrecursorCandidateValidator(
+            one_step,
+            mode=candidate_validation_mode,
+            forward_predictor=candidate_forward_predictor,
+            threshold=candidate_validation_threshold,
+        )
+
+    enhancements = RouteSearchSession(
+        one_step,
+        base_top_k=expansion_topk,
+        memory_enabled=memory_enabled,
+        memory_path=memory_path,
+        memory_candidate_weight=memory_candidate_weight,
+        memory_min_observations=memory_min_observations,
+        memory_top_k_increment=memory_top_k_increment,
+        memory_max_top_k=memory_max_top_k,
+        memory_ranker_checkpoint=memory_ranker_checkpoint,
+        memory_online_enabled=memory_online_enabled,
+        local_repair_enabled=local_repair_enabled,
+        local_repair_mode=local_repair_mode,
+        local_repair_checkpoint=local_repair_checkpoint,
+        local_repair_max_top_k=local_repair_max_top_k,
+        local_repair_rank_scale=local_repair_rank_scale,
+        local_repair_retry_growth=local_repair_retry_growth,
+        local_repair_min_increment=local_repair_min_increment,
+        local_repair_max_attempts_per_node=local_repair_max_attempts_per_node,
+        local_repair_max_total_repairs=local_repair_max_total_repairs,
+        local_repair_root=local_repair_root,
+        max_candidate_queries=max_candidate_queries,
+    )
+
+    def expansion_handle(x, topk=None):
+        return enhancements.predict_precursors(x, top_k=topk)
+
+    def plan_handle(x, y=0):
+        initial_top_k = enhancements.start_search(x)
+        try:
+            result = search_mcts_star_routes(
+                target_mol=x,
+                target_mol_id=y,
+                starting_mols=starting_mols,
+                expand_fn=expansion_handle,
+                iterations=iterations,
+                max_depth=max_depth,
+                exclude_target=exclude_target,
+                viz=viz,
+                viz_dir=viz_dir,
+                value_fn=value_fn,
+                keep_search=keep_search,
+                expansion_topk=initial_top_k,
+                repair_policy=(
+                    enhancements.repair_policy
+                    if enhancements.local_repair_enabled else None
+                ),
+                repair_max_attempts_per_node=local_repair_max_attempts_per_node,
+                repair_max_total_repairs=local_repair_max_total_repairs,
+                repair_root=local_repair_root,
+                repair_event_callback=enhancements.record_repair_event,
+                repair_mode=enhancements.effective_local_repair_mode,
+                repair_requested_mode=enhancements.requested_local_repair_mode,
+                learned_repair_policy=enhancements.learned_repair_policy,
+                repair_query_remaining_fn=(
+                    enhancements.candidate_queries_remaining),
+                repair_policy_warning_callback=(
+                    enhancements.record_policy_warning),
+                repair_fallback_reason=enhancements.policy_fallback_reason,
+                repair_action_selector=repair_action_selector,
+                source_aware_selection=(
+                    bool(source_aware_selection)
+                    and (
+                        bool(database_enabled)
+                        if source_aware_active is None
+                        else bool(source_aware_active)
+                    )),
+                mcts_exploration_constant=mcts_exploration_constant,
+                mcts_epsilon=mcts_epsilon,
+                mcts_random_seed=mcts_random_seed,
+            )
+        except Exception:
+            enhancements.finish_search(False, None)
+            plan_handle.last_metadata = enhancements.search_metadata()
+            raise
+        plan_handle.last_metadata = enhancements.finish_search(result[0], result[1])
+        return result
+
+    plan_handle.last_metadata = {}
+    plan_handle.enhancement_controller = enhancements
+    plan_handle.starting_mols = starting_mols
+    plan_handle.one_step = one_step
+    plan_handle.value_fn = value_fn
+    plan_handle.search_config = {
+        'iterations': iterations,
+        'max_depth': max_depth,
+        'expansion_topk': expansion_topk,
+        'database_enabled': bool(database_enabled),
+        'candidate_validation_mode': candidate_validation_mode,
+        'source_aware_selection': bool(source_aware_selection),
+    }
+    return plan_handle
+
+
+def init_rcr(config, dirpath):
+
+    class RCRInferenceWrapper:
+
+        def __init__(self, config):
+            info_path = os.path.join(dirpath, config['info_path'])
+            weights_path = os.path.join(dirpath, config['weights_path'])
+            self.condition_predictor = NeuralNetContextRecommender()
+            self.condition_predictor.load_nn_model(info_path=info_path,
+                                                   weights_path=weights_path)
+            self.model_name = 'rcr'
+
+        def __call__(self, rxn, topk, return_scores):
+            return self.condition_predictor.get_n_conditions(
+                rxn=rxn, n=topk, return_scores=return_scores)
+
+    rcr = RCRInferenceWrapper(config)
+    return rcr
+
+
+def init_parrot(config, dirpath):
+
+    class ParrotInferenceWrapper:
+
+        def __init__(self) -> None:
+            self.url = f'http://parrot_serve_container:9510/predictions/USPTO_condition'
+
+
+            self.headers = {'Content-Type': 'application/json'}
+            self.model_name = 'parrot'
+
+        def __call__(self, target, topk=10):
+            data = json.dumps([target])
+            response = requests.post(self.url, headers=self.headers, data=data)
+            condition_df = pd.read_json(response.json()[0])
+            condition_df = condition_df[[
+                'catalyst1', 'solvent1', 'solvent2', 'reagent1', 'reagent2',
+                'scores'
+            ]]
+            condition_df['Solvent'] = condition_df.apply(lambda row: '.'.join([
+                s for s in [row['solvent1'], row['solvent2']]
+                if canonicalize_smiles(s) != ''
+            ]),
+                                                         axis=1)
+            condition_df['Reagent'] = condition_df.apply(lambda row: '.'.join([
+                s for s in [row['reagent1'], row['reagent2']]
+                if canonicalize_smiles(s) != ''
+            ]),
+                                                         axis=1)
+            condition_df['Temperature'] = [
+                '' for x in range(len(condition_df))
+            ]
+            condition_df = condition_df[[
+                'Temperature', 'Solvent', 'Reagent', 'catalyst1', 'scores'
+            ]]
+            condition_df.columns = [
+                'Temperature', 'Solvent', 'Reagent', 'Catalyst', 'Score'
+            ]
+            condition_df = condition_df.iloc[:topk]
+            return condition_df
+
+    parrot = ParrotInferenceWrapper()
+    return parrot
+
+def load_reaction_filter(filter_path, cutoff=0.5, device='cpu'):
+    filter_path = os.path.abspath(os.path.join(
+                dirpath, 
+                '..',
+                filter_path))
+    filter_model = FilterModel(fp_dim=2048, dim=1024, dropout_rate=0.4)
+    filter_model.load_state_dict(
+        torch.load(filter_path, map_location='cpu'))
+    filter_policy = FilterPolicy(filter_model=filter_model, cutoff=cutoff, device=device)
+    return filter_policy
+
+def prepare_enzymatic_rxn_identifier(organic_enzyme_rxn_classifier_config, device='cpu'):
+    enzymatic_rxn_identifier = OrganicEnzymeRXNClassifier(
+                checkpoint_path=os.path.abspath(
+                    os.path.join(
+                        dirpath, 
+                        '..',
+                        organic_enzyme_rxn_classifier_config['checkpoint_path'])
+                    ),
+                device=device)
+    return enzymatic_rxn_identifier
+
+def prepare_enzyme_recommender(enzyme_rxn_classifier_config, device='cpu'):
+    enzyme_recommender = EnzymeRXNClassifier(
+                checkpoint_path=os.path.abspath(
+                os.path.join(
+                    dirpath,
+                    '..',
+                    enzyme_rxn_classifier_config['checkpoint_path'])
+                ),
+                device=device)
+    return enzyme_recommender

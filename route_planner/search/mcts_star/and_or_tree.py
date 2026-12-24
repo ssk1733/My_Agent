@@ -1,0 +1,562 @@
+import numpy as np
+from queue import Queue
+import logging
+from copy import deepcopy
+import networkx as nx
+from graphviz import Digraph
+from route_planner.planning_tools.expansion_width_policy import CandidateQueryBudgetExceeded
+from route_planner.search.mcts_star.molecule_search_node import MoleculeSearchNode
+from route_planner.search.mcts_star.reaction_search_node import ReactionSearchNode
+from route_planner.search.mcts_star.synthesis_route import SynthesisRoute
+
+
+def split_route_fn(node, tree):
+    new_tree = deepcopy(tree)
+    new_node = deepcopy(node)
+    org_parent_id = node.parent.serialize()
+    new_tree.id2node[org_parent_id].children = []
+    new_tree.id2node[org_parent_id].children.append(new_node)
+    new_node.parent = new_tree.id2node[org_parent_id]
+    new_tree.init_and_or()
+    return new_node, new_tree
+
+
+def prune_unsolved_nodes(tree):
+    known_mols = tree.known_mols
+    tree.known_mols = set()
+    new_tree = deepcopy(tree)
+    tree.known_mols = known_mols
+    node_queue = Queue()
+    node_queue.put(new_tree.root)
+    while not node_queue.empty():
+        node = node_queue.get()
+        if hasattr(node, 'mol'):
+            children = node.children
+            node.children = []
+            for child in children:
+                if child.succ:
+                    node.children.append(child)
+                    node_queue.put(child)
+        else:
+            for child in node.children:
+                node_queue.put(child)
+    new_tree.init_and_or()
+    return new_tree
+
+
+class AndOrSearchTree:
+    def __init__(self, target_mol, known_mols, value_fn, zero_known_value=True, max_depth=20):
+        self.target_mol = target_mol
+        self.known_mols = known_mols
+        self.value_fn = value_fn
+        self.zero_known_value = zero_known_value
+        self.max_depth = max_depth
+        self.mol_nodes = []
+        self.reaction_nodes = []
+
+        self.root = self._add_mol_node(target_mol, None)
+        self.succ = target_mol in known_mols
+        self.search_status = 0
+
+        if self.succ:
+            logging.info('Synthesis route found: target in starting molecules')
+
+    def _add_mol_node(self, mol, parent):
+        is_known = mol in self.known_mols
+
+        init_value = self.value_fn(mol)
+
+        mol_node = MoleculeSearchNode(
+            mol=mol,
+            init_value=init_value,
+            parent=parent,
+            is_known=is_known,
+            zero_known_value=self.zero_known_value,
+            max_depth=self.max_depth
+        )
+        self.mol_nodes.append(mol_node)
+        mol_node.id = len(self.mol_nodes)
+
+        return mol_node
+
+    def _add_reaction_and_mol_nodes(
+            self, cost, mols, parent, template, ancestors, candidate_rank=None,
+            parent_top_k=None, source="MODEL", prior=0.0,
+            database_reaction_ids=(), metadata=None):
+        assert cost >= 0
+
+        for mol in mols:
+            if mol in ancestors:
+                return
+
+        reaction_node = ReactionSearchNode(
+            parent, cost, template, candidate_rank, parent_top_k, source, prior,
+            database_reaction_ids, metadata)
+        current_mol_nodes = []
+        for mol in mols:
+            new_mol_node = self._add_mol_node(mol, reaction_node)
+            new_mol_node.incoming_candidate_rank = candidate_rank
+            new_mol_node.incoming_parent_top_k = parent_top_k
+            new_mol_node.incoming_source = reaction_node.source
+            new_mol_node.incoming_prior = reaction_node.prior
+            new_mol_node.incoming_database_reaction_ids = (
+                reaction_node.database_reaction_ids)
+            current_mol_nodes.append(new_mol_node)
+        for new_mol_node in current_mol_nodes:
+            for sibling_mol_node in current_mol_nodes:
+                if new_mol_node.id != sibling_mol_node.id:
+                    new_mol_node.sibling.append(sibling_mol_node)
+        reaction_node.init_values()
+        self.reaction_nodes.append(reaction_node)
+        reaction_node.id = len(self.reaction_nodes)
+
+        return reaction_node
+
+    def _select_rollout_reaction(self, mol_node):
+        assert mol_node
+
+        if len(mol_node.children) == 0 and mol_node.open:
+            logging.info('Rollout fails on %s!' % mol_node.mol)
+            return
+        if mol_node.depth == self.max_depth - 1:
+            assert not mol_node.open
+            mol_node.go_back = True
+            return mol_node
+
+        grandchildren_values = []
+        grandchildren = []
+        succ_mol_sibling = []
+        for child in mol_node.children:
+            if child is not None:
+                for grandchild in child.children:
+                    if grandchild.is_terminal():
+                        grandchildren_values.append(np.inf)
+                    else:
+                        grandchildren_values.append(grandchild.v_target())
+                    if grandchild.succ and grandchild.sibling:
+                        succ_mol_sibling.extend(grandchild.sibling)
+                    else:
+                        pass
+                    grandchildren.append(grandchild)
+        succ_mol_sibling = sorted(
+            set(succ_mol_sibling),
+            key=lambda node: (str(node.mol), int(node.depth), int(node.id)),
+        )
+        if succ_mol_sibling:
+            succ_mol_sibling_values = []
+            for grandchild in succ_mol_sibling:
+                if grandchild.is_terminal():
+                    succ_mol_sibling_values.append(np.inf)
+                else:
+                    succ_mol_sibling_values.append(grandchild.v_target())
+            succ_mol_sibling_values = np.array(succ_mol_sibling_values)
+            rollout_next = succ_mol_sibling[np.argmin(succ_mol_sibling_values)]
+            return rollout_next
+        grandchildren_values = np.array(grandchildren_values)
+        rollout_next = grandchildren[np.argmin(grandchildren_values)]
+        return rollout_next
+
+    def expand(
+            self, mol_node, reactant_lists, costs, templates, max_depth=10,
+            expansion_top_k=None, sources=None, source_ranks=None,
+            source_top_ks=None, priors=None, database_reaction_ids=None,
+            candidate_metadata=None):
+        if expansion_top_k is not None:
+            mol_node.expansion_top_k = int(expansion_top_k)
+        assert not mol_node.is_known and not mol_node.children
+
+        if (costs is None) or (mol_node.depth > max_depth):
+            assert mol_node.init_values(no_child=True) == np.inf
+            if mol_node.parent:
+                mol_node.parent.backup(np.inf, from_mol=mol_node.mol)
+            return self.succ, mol_node.succ
+
+        assert mol_node.open
+        mol_node.expansion_top_k = int(expansion_top_k or len(costs))
+        ancestors = mol_node.get_ancestors()
+        for i in range(len(costs)):
+            identity = (tuple(sorted(reactant_lists[i])), str(templates[i]))
+            if identity in mol_node.candidate_identities:
+                continue
+            reaction = self._add_reaction_and_mol_nodes(
+                costs[i], reactant_lists[i], mol_node, templates[i], ancestors,
+                candidate_rank=(source_ranks[i] if source_ranks else i + 1),
+                parent_top_k=(source_top_ks[i] if source_top_ks else mol_node.expansion_top_k),
+                source=(sources[i] if sources else "MODEL"),
+                prior=(priors[i] if priors else np.exp(-float(costs[i]))),
+                database_reaction_ids=(
+                    database_reaction_ids[i] if database_reaction_ids else ()),
+                metadata=(candidate_metadata[i] if candidate_metadata else None))
+            if reaction is not None:
+                mol_node.candidate_identities.add(identity)
+
+        if len(mol_node.children) == 0:
+            assert mol_node.init_values(no_child=True) == np.inf
+            if mol_node.parent:
+                mol_node.parent.backup(np.inf, from_mol=mol_node.mol)
+            return self.succ, mol_node.succ
+
+        v_delta = mol_node.init_values()
+        if mol_node.parent:
+            mol_node.parent.backup(v_delta, from_mol=mol_node.mol)
+
+        if not self.succ and self.root.succ:
+
+            self.succ = True
+
+        return self.succ, mol_node.succ
+
+    def _recompute_tree_values(self):
+        """Recompute AND/OR values after adding repaired alternatives."""
+        def visit_molecule(node):
+            if node.is_known:
+                node.value = 0.0 if self.zero_known_value else node.pred_value
+                node.succ = True
+                node.succ_value = node.value
+                return node.value
+            if node.open and not node.children:
+                node.value = node.pred_value
+                node.succ = False
+                node.succ_value = np.inf
+                return node.value
+            for reaction in node.children:
+                visit_reaction(reaction)
+            node.value = min(
+                (reaction.value for reaction in node.children), default=np.inf)
+            node.succ = any(reaction.succ for reaction in node.children)
+            node.succ_value = min(
+                (reaction.succ_value for reaction in node.children if reaction.succ),
+                default=np.inf)
+            return node.value
+
+        def visit_reaction(node):
+            for molecule in node.children:
+                visit_molecule(molecule)
+            node.value = node.cost + sum(molecule.value for molecule in node.children)
+            node.succ = all(molecule.succ for molecule in node.children)
+            node.succ_value = (
+                node.cost + sum(molecule.succ_value for molecule in node.children)
+                if node.succ else np.inf)
+            return node.value
+
+        visit_molecule(self.root)
+        self.succ = bool(self.root.succ)
+
+        def set_targets(molecule):
+            for reaction in molecule.children:
+                parent_target = molecule.v_target()
+                if np.isinf(parent_target) and np.isinf(molecule.value):
+
+
+                    reaction.target_value = reaction.value
+                else:
+                    reaction.target_value = parent_target - molecule.value + reaction.value
+                for child in reaction.children:
+                    set_targets(child)
+
+        set_targets(self.root)
+
+    def widen(
+            self, mol_node, reactant_lists, costs, templates, expansion_top_k,
+            sources=None, source_ranks=None, source_top_ks=None, priors=None,
+            database_reaction_ids=None, candidate_metadata=None,
+            max_depth=None):
+        """Append only unseen candidates to an already-expanded OR node."""
+        depth_limit = self.max_depth if max_depth is None else int(max_depth)
+        if costs is None or mol_node.is_known or mol_node.depth > depth_limit:
+            return 0
+        ancestors = mol_node.get_ancestors()
+        added = 0
+        for i in range(len(costs)):
+            identity = (tuple(sorted(reactant_lists[i])), str(templates[i]))
+            if identity in mol_node.candidate_identities:
+                continue
+            reaction = self._add_reaction_and_mol_nodes(
+                costs[i], reactant_lists[i], mol_node, templates[i], ancestors,
+                candidate_rank=(source_ranks[i] if source_ranks else i + 1),
+                parent_top_k=(source_top_ks[i] if source_top_ks else int(expansion_top_k)),
+                source=(sources[i] if sources else "MODEL"),
+                prior=(priors[i] if priors else np.exp(-float(costs[i]))),
+                database_reaction_ids=(
+                    database_reaction_ids[i] if database_reaction_ids else ()),
+                metadata=(candidate_metadata[i] if candidate_metadata else None))
+            if reaction is not None:
+                mol_node.candidate_identities.add(identity)
+                added += 1
+        mol_node.expansion_top_k = int(expansion_top_k)
+        if added:
+            mol_node.go_back = False
+            self._recompute_tree_values()
+        return added
+
+    def rollout(self, mol_node, expand_fn, max_depth=10, expansion_top_k=10):
+        try:
+            result = expand_fn(mol_node.mol, topk=expansion_top_k)
+        except CandidateQueryBudgetExceeded:
+            raise
+        except:
+            result = None
+        if result is not None and (len(result['scores']) > 0):
+            reactants = result['reactants']
+            scores = result['scores']
+            costs = result.get('costs')
+            if costs is None:
+                costs = 0.0 - np.log(np.clip(np.array(scores), 1e-3, 1.0))
+
+            if 'templates' in result.keys():
+                templates = result['templates']
+            else:
+                templates = result['template']
+
+            reactant_lists = []
+            for j in range(len(scores)):
+                reactant_list = sorted(set(reactants[j].split('.')))
+                reactant_lists.append(reactant_list)
+
+
+            assert mol_node.open
+            succ, mol_node_succ = self.expand(
+                mol_node, reactant_lists, costs, templates, max_depth=max_depth,
+                expansion_top_k=expansion_top_k,
+                sources=result.get('sources'),
+                source_ranks=result.get('source_ranks'),
+                source_top_ks=result.get('source_top_ks'),
+                priors=scores,
+                database_reaction_ids=result.get('database_reaction_ids'),
+                candidate_metadata=result.get('candidate_metadata'))
+            return succ, mol_node_succ
+
+        else:
+            self.expand(
+                mol_node, None, None, None, expansion_top_k=expansion_top_k)
+            logging.info('Rollout expansion fails on %s!' % mol_node.mol)
+            return False, False
+
+    def extract_best_route(self):
+        if not self.succ:
+            return None
+
+        syn_route = SynthesisRoute(
+            target_mol=self.root.mol,
+            succ_value=self.root.succ_value,
+            search_status=self.search_status
+        )
+
+        mol_queue = Queue()
+        mol_queue.put(self.root)
+        while not mol_queue.empty():
+            mol = mol_queue.get()
+            if mol.is_known:
+                syn_route.set_value(mol.mol, mol.succ_value)
+                continue
+
+            best_reaction = None
+            for reaction in mol.children:
+                if reaction.succ:
+                    if best_reaction is None or \
+                            reaction.succ_value < best_reaction.succ_value:
+                        best_reaction = reaction
+            assert best_reaction.succ_value == mol.succ_value
+
+            reactants = []
+            for reactant in best_reaction.children:
+                mol_queue.put(reactant)
+                reactants.append(reactant.mol)
+
+            syn_route.add_reaction(
+                mol=mol.mol,
+                value=mol.succ_value,
+                template=best_reaction.template,
+                reactants=reactants,
+                cost=best_reaction.cost,
+                source=best_reaction.source,
+                database_reaction_ids=best_reaction.database_reaction_ids,
+                metadata=best_reaction.metadata,
+            )
+        syn_route.succ = True
+        self.best_route = syn_route
+
+        return syn_route
+
+    def convert_succ_route(self):
+        if not self.succ:
+            return None
+
+        syn_route = SynthesisRoute(
+            target_mol=self.root.mol,
+            succ_value=self.root.succ_value,
+            search_status=self.search_status
+        )
+
+        mol_queue = Queue()
+        mol_queue.put(self.root)
+        while not mol_queue.empty():
+            mol = mol_queue.get()
+            if mol.is_known:
+                syn_route.set_value(mol.mol, mol.succ_value)
+                continue
+            assert len(mol.children) == 1
+            reaction = mol.children[0]
+            assert reaction.succ
+            reactants = []
+            for reactant in reaction.children:
+                mol_queue.put(reactant)
+                reactants.append(reactant.mol)
+
+            syn_route.add_reaction(
+                mol=mol.mol,
+                value=mol.succ_value,
+                template=reaction.template,
+                reactants=reactants,
+                cost=reaction.cost,
+                source=reaction.source,
+                database_reaction_ids=reaction.database_reaction_ids,
+                metadata=reaction.metadata,
+            )
+        syn_route.succ = True
+        return syn_route
+
+    def init_and_or(self):
+        tree_id = []
+        self.mol_nodes = []
+        self.reaction_nodes = []
+        self.id2node = {}
+        self.node2id = {}
+        node_quene = Queue()
+        node_quene.put(self.root)
+        while not node_quene.empty():
+            node = node_quene.get()
+            tree_id.append(node.serialize())
+            self.id2node.update({node.serialize(): node})
+            self.node2id.update({node: node.serialize()})
+            if hasattr(node, 'mol'):
+                self.mol_nodes.append(node)
+            else:
+                self.reaction_nodes.append(node)
+            for c in node.children:
+                node_quene.put(c)
+
+        self.tree_id = ',  '.join(tree_id)
+
+    def check_split_end(self):
+        flag = True
+        for rxn_node in self.reaction_nodes:
+            if not rxn_node.parent.children == [rxn_node]:
+                return False
+        return flag
+
+    def check_split_route_succ(self):
+        flag = True
+        leaf_mol_nodes = []
+        for mol_node in self.mol_nodes:
+            if len(mol_node.children) == 0:
+                leaf_mol_nodes.append(mol_node)
+                if not mol_node.succ:
+                    flag = False
+        return flag
+
+    def extract_solved_routes(self):
+        copy_route = prune_unsolved_nodes(self)
+        all_routes = []
+        all_succ_routes = []
+        tree_id_list = []
+        node_queue = Queue()
+        node_queue.put((copy_route.root, None))
+        while not node_queue.empty():
+            node, split_route = node_queue.get()
+            if node.parent is None:
+                new_root = deepcopy(node)
+                new_root.children = []
+                split_route = AndOrSearchTree(target_mol=self.target_mol,
+                                      known_mols=set(),
+                                      value_fn=lambda x: 0.)
+                split_route.succ = self.succ
+                split_route.max_depth = self.max_depth
+                split_route.zero_known_value = self.zero_known_value
+                split_route.search_status = self.search_status
+                split_route.root = new_root
+
+                split_route.mol_nodes = []
+                split_route.reaction_nodes = []
+                split_route.known_mols = set()
+
+                split_route.init_and_or()
+            if hasattr(node, 'mol'):
+                this_new_tree = []
+                for rxn_c in node.children:
+                    if not rxn_c.succ:
+                        continue
+                    new_rxn_c, new_route = split_route_fn(rxn_c, split_route)
+                    node_queue.put((new_rxn_c, new_route))
+                    this_new_tree.append(new_route)
+                    if new_route.check_split_end() and new_route.tree_id not in tree_id_list:
+                        all_routes.append(new_route)
+                        tree_id_list.append(new_route.tree_id)
+                if node.parent:
+                    for sbling in node.parent.children:
+                        if sbling != node:
+                            for sbling_rxn_c in sbling.children:
+                                if not sbling_rxn_c.succ:
+                                    continue
+                                for new_route in this_new_tree:
+                                    new_sbling_rxn_c, new_route = split_route_fn(
+                                        sbling_rxn_c, new_route)
+                                    node_queue.put(
+                                        (new_sbling_rxn_c, new_route))
+                                    if new_route.check_split_end() and new_route.tree_id not in tree_id_list:
+                                        all_routes.append(new_route)
+                                        tree_id_list.append(new_route.tree_id)
+            else:
+                for mol_c in node.children:
+                    split_route.init_and_or()
+                    node_queue.put((mol_c, split_route))
+                    if split_route.check_split_end() and split_route.tree_id not in tree_id_list:
+                        all_routes.append(split_route)
+                        tree_id_list.append(split_route.tree_id)
+
+        for route in all_routes:
+            if route.check_split_route_succ():
+                all_succ_routes.append(route.convert_succ_route())
+        if len(all_succ_routes) == 0:
+            all_succ_routes = [self.best_route]
+        return all_succ_routes
+
+    def viz_search_tree(self, viz_file):
+        G = Digraph('G', filename=viz_file)
+        G.attr(rankdir='LR')
+        G.attr('node', shape='box')
+        G.format = 'pdf'
+
+        node_queue = Queue()
+        node_queue.put((self.root, None))
+        while not node_queue.empty():
+            node, parent = node_queue.get()
+
+            if node.open:
+                color = 'lightgrey'
+            else:
+                color = 'aquamarine'
+
+            if hasattr(node, 'mol'):
+                shape = 'box'
+            else:
+                shape = 'rarrow'
+
+            if node.succ:
+                color = 'lightblue'
+                if hasattr(node, 'mol') and node.is_known:
+                    color = 'lightyellow'
+
+            G.node(node.serialize(), shape=shape, color=color, style='filled')
+
+            label = ''
+            if hasattr(parent, 'mol'):
+                label = '%.3f' % node.cost
+            if parent is not None:
+                G.edge(parent.serialize(), node.serialize(), label=label)
+
+            if node.children is not None:
+                for c in node.children:
+                    node_queue.put((c, node))
+
+        G.render()

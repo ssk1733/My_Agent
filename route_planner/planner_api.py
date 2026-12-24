@@ -1,0 +1,1357 @@
+from collections import OrderedDict, defaultdict
+from copy import deepcopy
+import json
+import os
+from queue import Queue
+
+import numpy as np
+import pandas as pd
+import requests
+import torch
+import logging
+import time
+from pathlib import Path
+from tqdm import tqdm
+import yaml
+from route_planner.runtime import (
+    smiles_to_fingerprint,
+)
+import ipywidgets as widgets
+from rdkit import Chem
+from rdkit.Chem import AllChem
+from route_planner.runtime.component_factory import (
+    FilteredStockLoader,
+    select_predictor_configs,
+    resolve_predictor_paths,
+    init_parrot,
+    init_rcr,
+    prepare_enzymatic_rxn_identifier,
+    prepare_enzyme_recommender,
+    build_route_search,
+    build_predictor_ensemble,
+    load_tree_lstm_route_ranker,
+    build_precursor_predictor,
+    load_stock_molecules,
+    load_filtered_stocks,
+    prepare_stock_dataset_using_filter,
+)
+from route_planner.runtime.planning_helpers import (
+    canonicalize_smiles,
+    predict_condition_for_dict_route,
+    max_reaction_depth,
+)
+from route_planner.diagnostics import configure_logging
+from value_function.value_mlp import MaxDepthValueMLP, ValueMLP
+from organic_enzyme_rxn_classifier.inference_api import (
+    OrganicEnzymeRXNClassifier,
+    EnzymeRXNClassifier,
+)
+from condition_predictor.condition_model import NeuralNetContextRecommender
+from easifa.interface.utils import (
+    EasIFAInferenceAPI,
+    UniProtParserEC,
+    full_swissprot_checkpoint_path,
+    get_structure_html_and_active_data,
+    uniprot_csv_path,
+    pdb_cache_path,
+    chebi_path,
+    uniprot_rxn_path,
+    uniprot_json_path,
+)
+from IPython.display import display, HTML
+from ipywidgets import (
+    HBox,
+    Label,
+    VBox,
+    Text,
+    Output,
+    Checkbox,
+    IntText,
+    FloatText,
+    Button,
+    Dropdown,
+    BoundedIntText,
+    BoundedFloatText,
+    SelectMultiple,
+    Layout,
+)
+
+from route_planner.rendering.route_diagram import build_route_diagram
+
+dirpath = os.path.dirname(os.path.abspath(__file__))
+
+
+class RetrosynthesisPlanner:
+
+    def __init__(self, config):
+
+        self.config = config
+
+        self.gpu = self.config["gpu"]
+        self.expansion_topk = self.config["expansion_topk"]
+        self.iterations = self.config["iterations"]
+        self.max_depth = self.config["max_depth"]
+        self.stocks = self.config["stocks"]
+        self.stock_limit_dict = self.config.get("stock_limit_dict", None)
+
+        self.exclude_target = self.config["exclude_target"]
+        self.search_strategy = self.config["search_strategy"]
+        self.keep_search = self.config["keep_search"]
+
+
+        self.memory_enabled = bool(self.config.get("memory_enabled", False))
+        self.memory_path = self.config.get("memory_path")
+        self.memory_candidate_weight = float(
+            self.config.get("memory_candidate_weight", 0.10))
+        self.memory_min_observations = int(
+            self.config.get("memory_min_observations", 1))
+        self.memory_top_k_increment = int(
+            self.config.get("memory_top_k_increment", 10))
+        self.memory_max_top_k = max(
+            self.expansion_topk, int(self.config.get("memory_max_top_k", 50)))
+        self.local_repair_enabled = bool(
+            self.config.get("local_repair_enabled", False))
+        self.local_repair_mode = self.config.get("local_repair_mode")
+        self.local_repair_checkpoint = self.config.get(
+            "local_repair_checkpoint")
+        self.max_candidate_queries = self.config.get("max_candidate_queries")
+        configured_repair_max = self.config.get("local_repair_max_top_k")
+        self.local_repair_max_top_k = max(
+            self.expansion_topk,
+            int(configured_repair_max) if configured_repair_max is not None
+            else max(50, self.expansion_topk * 2),
+        )
+        self.local_repair_rank_scale = float(
+            self.config.get("local_repair_rank_scale", 1.0))
+        self.local_repair_retry_growth = float(
+            self.config.get("local_repair_retry_growth", 1.5))
+        self.local_repair_min_increment = int(
+            self.config.get("local_repair_min_increment", 2))
+        self.local_repair_max_attempts_per_node = int(
+            self.config.get("local_repair_max_attempts_per_node", 1))
+        self.local_repair_max_total_repairs = int(
+            self.config.get("local_repair_max_total_repairs", 10))
+        self.local_repair_root = bool(
+            self.config.get("local_repair_root", True))
+        self.database_enabled = bool(
+            self.config.get("database_enabled", False))
+        self.database_path = self.config.get("database_path")
+        self.database_top_k = int(self.config.get("database_top_k", 20))
+        self.hybrid_candidate_beam_width = int(
+            self.config.get("hybrid_candidate_beam_width", 40))
+        self.respect_reaction_direction = bool(
+            self.config.get("respect_reaction_direction", True))
+        self.allow_unknown_direction = bool(
+            self.config.get("allow_unknown_direction", True))
+        self.candidate_fusion_enabled = bool(
+            self.config.get("candidate_fusion_enabled", False))
+        self.candidate_fusion_beam_width = int(
+            self.config.get("candidate_fusion_beam_width", 50))
+        self.candidate_fusion_method = self.config.get(
+            "candidate_fusion_method", "noisy_or")
+        self.candidate_fusion_consensus_bonus = float(
+            self.config.get("candidate_fusion_consensus_bonus", 0.05))
+        self.candidate_fusion_top1_safe = bool(
+            self.config.get("candidate_fusion_top1_safe", False))
+        self.candidate_fusion_anchor_model = self.config.get(
+            "candidate_fusion_anchor_model")
+        self.candidate_fusion_top1_tie_epsilon = float(
+            self.config.get("candidate_fusion_top1_tie_epsilon", 1.0e-6))
+        self.candidate_validation_mode = str(
+            self.config.get("candidate_validation_mode", "off"))
+        self.candidate_validation_threshold = float(
+            self.config.get("candidate_validation_threshold", 0.30))
+        self.source_aware_selection = bool(
+            self.config.get("source_aware_selection", True))
+        self.mcts_exploration_constant = float(
+            self.config.get("mcts_exploration_constant", 1.4))
+        self.mcts_epsilon = float(self.config.get("mcts_epsilon", 0.10))
+        self.mcts_random_seed = int(
+            self.config.get("mcts_random_seed", 100))
+
+
+
+        self.one_step_model_configs = self.config["one_step_model_configs"]
+
+
+
+
+
+
+
+
+
+
+
+        self.use_filter = self.config["use_filter"]
+        self.filter_path = self.config["filter_path"]
+        self.keep_score = self.config["keep_score"]
+
+
+        self.use_value_fn = self.config["use_value_fn"]
+        self.n_layers = self.config["n_layers"]
+        self.fp_dim = self.config["fp_dim"]
+        self.value_fn_save_folder = self.config["value_fn_save_folder"]
+        self.value_model = self.config["value_model"]
+        self.latent_dim = self.config["latent_dim"]
+        self.use_depth_value_fn = self.config["use_depth_value_fn"]
+        self.value_mode = self.config.get("value_mode")
+        if self.value_mode is None:
+            self.value_mode = (
+                "depth" if self.use_depth_value_fn else
+                "chem" if self.use_value_fn else "off"
+            )
+        if self.value_mode not in {"off", "depth", "chem", "sequence_cost"}:
+            raise ValueError("value_mode must be off, depth, chem, or sequence_cost")
+        self.use_depth_value_fn = self.value_mode == "depth"
+        self.use_value_fn = self.value_mode in {"chem", "sequence_cost"}
+        self.value_model_path = self.config.get("value_model_path")
+        if self.value_mode == "sequence_cost":
+            if "sequence_cost_checkpoint" in self.config:
+                sequence_value_path = self.config["sequence_cost_checkpoint"]
+                self.value_model_path = (
+                    str(Path(dirpath).parent / Path(sequence_value_path).expanduser())
+                    if sequence_value_path else None
+                )
+        self.depth_value_latent_dim = self.config["depth_value_latent_dim"]
+        self.depth_output_dim = self.config["depth_output_dim"]
+
+
+        self.pred_condition = self.config["pred_condition"]
+        self.condition_config = self.config["condition_config"]
+
+
+        self.organic_enzyme_rxn_classification = self.config[
+            "organic_enzyme_rxn_classification"
+        ]
+        self.organic_enzyme_rxn_classifier_config = self.config[
+            "organic_enzyme_rxn_classifier_config"
+        ]
+
+        self.enzyme_assign = self.config["enzyme_assign"]
+        self.enzyme_rxn_classifier_config = self.config["enzyme_rxn_classifier_config"]
+
+        self.config["rxn_attributes"] = []
+
+        for rxn_attribute in [
+            "pred_condition",
+            "organic_enzyme_rxn_classification",
+            "enzyme_assign",
+        ]:
+            if self.config[rxn_attribute]:
+                self.config["rxn_attributes"].append(rxn_attribute)
+
+
+        self.easifa_config = self.config["easifa_config"]
+
+
+        self.pathway_ranking_config = self.config["pathway_ranking_config"]
+
+
+        self.viz = self.config["viz"]
+        self.viz_dir = self.config["viz_dir"]
+        self._calculate_stocks_property()
+
+    def _calculate_stocks_property(self):
+        FilteredStockLoader(self.stocks)
+
+    def select_stock(self, stock_name):
+        self.starting_molecules = self.stocks[stock_name]
+        self.selected_stock_names = [stock_name]
+        logging.info(f"Selected Stock: {stock_name}")
+
+    def select_stocks(self, stock_names):
+        self.starting_molecules = [self.stocks[x] for x in stock_names]
+        self.selected_stock_names = list(stock_names)
+        logging.info(f"Selected Stock: {stock_names}")
+    
+    def select_pathway_ranker(self, ranker_name):
+        self.pathway_ranker_name = self.pathway_ranking_config[ranker_name]
+        if self.pathway_ranker_name == "tree_lstm_ranker":
+            self.pathway_ranker = load_tree_lstm_route_ranker()
+        elif self.pathway_ranker_name == "depth_based_ranker":
+            pass
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    def select_precursor_predictors(self, model_names):
+        """
+        model_show_name: graph_template_models.uspto_full
+                            sequence_ensemble_models.bionav_one_step
+        """
+        if isinstance(model_names, str):
+            model_names = [model_names]
+
+        (
+            self.selected_one_step_model_configs,
+            self.selected_model_subnames,
+            self.selected_one_step_model_types,
+        ) = select_predictor_configs(model_names, self.one_step_model_configs)
+        self._resolve_selected_predictor_paths()
+
+    def select_condition_predictor(self, model_name):
+        self.condition_config = self.condition_config[model_name]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    def _resolve_selected_predictor_paths(self):
+        self.selected_one_step_model_configs = resolve_predictor_paths(
+            self.selected_one_step_model_types, self.selected_one_step_model_configs
+        )
+
+    def initialize_search(
+        self,
+        prepare_easifa=True,
+        prepare_condition_predictor=True,
+        prepare_enzyme_recommander=True,
+    ):
+        if not hasattr(self, "starting_molecules"):
+            print(list(self.stocks.keys()))
+            raise ValueError("Please select building block dataset")
+        device = torch.device("cuda:%d" % self.gpu if self.gpu >= 0 else "cpu")
+        if isinstance(self.starting_molecules, str):
+            starting_molecules = os.path.join(dirpath, self.starting_molecules)
+            starting_mols = prepare_stock_dataset_using_filter(starting_molecules, limit_dict=self.stock_limit_dict)
+        elif isinstance(self.starting_molecules, list):
+            starting_molecules = [
+                os.path.join(dirpath, x) for x in self.starting_molecules
+            ]
+            starting_mols = load_filtered_stocks(
+                starting_molecules, limit_dict=self.stock_limit_dict
+            )
+        else:
+            raise ValueError("Stock error")
+        filter_path = os.path.join(dirpath, self.filter_path)
+
+        if len(self.selected_one_step_model_configs) == 1:
+            one_step = build_precursor_predictor(
+                one_step_model_type=self.selected_one_step_model_types[0],
+                model_configs=self.selected_one_step_model_configs[0],
+                device=device,
+                use_filter=self.use_filter,
+                filter_path=filter_path,
+                expansion_topk=self.expansion_topk,
+                keep_score=self.keep_score,
+            )
+
+        else:
+            one_step = build_predictor_ensemble(
+                one_step_model_types=self.selected_one_step_model_types,
+                model_configs=self.selected_one_step_model_configs,
+                device=device,
+                use_filter=self.use_filter,
+                filter_path=filter_path,
+                expansion_topk=self.expansion_topk,
+                keep_score=self.keep_score,
+                weights=[float(model_configs['weight']) for model_configs in self.selected_one_step_model_configs],
+                fusion_enabled=self.candidate_fusion_enabled,
+                fusion_beam_width=self.candidate_fusion_beam_width,
+                fusion_consensus_bonus=self.candidate_fusion_consensus_bonus,
+                fusion_method=self.candidate_fusion_method,
+                fusion_top1_safe=self.candidate_fusion_top1_safe,
+                fusion_anchor_model=self.candidate_fusion_anchor_model,
+                fusion_top1_tie_epsilon=(
+                    self.candidate_fusion_top1_tie_epsilon
+                ),
+            )
+
+        if self.use_value_fn and self.use_depth_value_fn:
+            raise ValueError("Please select 'use_value_fn' or 'use_depth_value_fn'")
+        elif self.use_value_fn:
+            logging.info("use guiding function")
+            model = ValueMLP(
+                n_layers=self.n_layers,
+                fp_dim=self.fp_dim,
+                latent_dim=self.latent_dim,
+                dropout_rate=0.1,
+                device=device,
+            ).to(device)
+            value_fn_save_folder = os.path.join(dirpath, self.value_fn_save_folder)
+            if self.value_model_path:
+                model_f = os.path.abspath(os.path.expanduser(self.value_model_path))
+            else:
+                model_f = "%s/%s" % (value_fn_save_folder, self.value_model)
+            logging.info("Loading value nn from %s" % model_f)
+            model.load_state_dict(torch.load(model_f, map_location=device))
+            model.eval()
+
+            def value_fn(mol):
+                fp = smiles_to_fingerprint(mol, fp_dim=self.fp_dim).reshape(1, -1)
+                fp = torch.FloatTensor(fp).to(device)
+                v = model(fp).item()
+                return v
+
+        elif self.use_depth_value_fn:
+            logging.info("use depth value guiding function")
+            model = MaxDepthValueMLP(
+                n_layers=self.n_layers,
+                fp_dim=self.fp_dim,
+                latent_dim=self.depth_value_latent_dim,
+                output_dim=self.depth_output_dim,
+                dropout_rate=0.4,
+            ).to(device)
+            value_fn_save_folder = os.path.join(dirpath, self.value_fn_save_folder)
+            model_f = "%s/%s" % (value_fn_save_folder, self.value_model)
+            logging.info("Loading value nn from %s" % model_f)
+            model.load_state_dict(torch.load(model_f, map_location=device))
+            model.eval()
+
+            def value_fn(mol):
+                fp = smiles_to_fingerprint(mol, fp_dim=self.fp_dim).reshape(1, -1)
+                fp = torch.FloatTensor(fp).to(device)
+                y_pred = model(fp).argmax(dim=1)
+                depth = y_pred + 1
+                return depth.float().item()
+
+        else:
+
+            def value_fn(x):
+                return 0.0
+
+        self.plan_handle = build_route_search(
+            one_step=one_step,
+            starting_mols=starting_mols,
+            expansion_topk=self.expansion_topk,
+            iterations=self.iterations,
+            exclude_target=self.exclude_target,
+            viz=self.viz,
+            viz_dir=self.viz_dir,
+            max_depth=self.max_depth,
+            search_strategy=self.search_strategy,
+            value_fn=value_fn,
+            keep_search=self.keep_search,
+            memory_enabled=self.memory_enabled,
+            memory_path=self.memory_path,
+            memory_candidate_weight=self.memory_candidate_weight,
+            memory_min_observations=self.memory_min_observations,
+            memory_top_k_increment=self.memory_top_k_increment,
+            memory_max_top_k=self.memory_max_top_k,
+            local_repair_enabled=self.local_repair_enabled,
+            local_repair_mode=self.local_repair_mode,
+            local_repair_checkpoint=self.local_repair_checkpoint,
+            local_repair_max_top_k=self.local_repair_max_top_k,
+            local_repair_rank_scale=self.local_repair_rank_scale,
+            local_repair_retry_growth=self.local_repair_retry_growth,
+            local_repair_min_increment=self.local_repair_min_increment,
+            local_repair_max_attempts_per_node=(
+                self.local_repair_max_attempts_per_node),
+            local_repair_max_total_repairs=self.local_repair_max_total_repairs,
+            local_repair_root=self.local_repair_root,
+            max_candidate_queries=self.max_candidate_queries,
+            database_enabled=self.database_enabled,
+            database_path=self.database_path,
+            database_top_k=self.database_top_k,
+            hybrid_candidate_beam_width=self.hybrid_candidate_beam_width,
+            respect_reaction_direction=self.respect_reaction_direction,
+            allow_unknown_direction=self.allow_unknown_direction,
+            source_aware_selection=self.source_aware_selection,
+            mcts_exploration_constant=self.mcts_exploration_constant,
+            mcts_epsilon=self.mcts_epsilon,
+            mcts_random_seed=self.mcts_random_seed,
+            candidate_validation_mode=self.candidate_validation_mode,
+            candidate_validation_threshold=self.candidate_validation_threshold,
+            source_aware_active=(
+                self.database_enabled or self.candidate_fusion_enabled),
+        )
+
+
+
+
+
+
+
+
+
+
+        if prepare_condition_predictor:
+            if self.condition_config["model_name"] == "rcr":
+                self.condition_predictor = init_rcr(
+                    self.condition_config, dirpath=dirpath
+                )
+            elif self.condition_config["model_name"] == "parrot":
+                self.condition_predictor = init_parrot(
+                    self.condition_config, dirpath=dirpath
+                )
+            else:
+                raise ValueError
+
+
+        if prepare_enzyme_recommander:
+            self.organic_enzyme_rxn_classifer = prepare_enzymatic_rxn_identifier(
+                self.organic_enzyme_rxn_classifier_config, device="cpu"
+            )
+            self.enzyme_rxn_classifer = prepare_enzyme_recommender(
+                self.enzyme_rxn_classifier_config, device="cpu"
+            )
+
+        if prepare_easifa:
+            self.easifa_annotator = EasIFAInferenceAPI(
+                model_checkpoint_path=os.path.join(
+                    dirpath, self.easifa_config["checkpoint_path"]
+                ),
+                device="cuda:0",
+            )
+            self.uniprot_parser = UniProtParserEC(
+        json_folder=uniprot_json_path,
+        csv_folder=uniprot_csv_path,
+        alphafolddb_folder=pdb_cache_path,
+        chebi_path=chebi_path,
+        rxn_folder=uniprot_rxn_path,
+    )
+
+    def predict_condition(self):
+        assert self.result
+        all_succ_routes = self.result["all_succ_routes"]
+        all_succ_dict_routes = [route.route_to_dict() for route in all_succ_routes]
+        rxn_with_condition = [
+            predict_condition_for_dict_route(
+                self.condition_predictor, route, self.condition_config["topk"]
+            )
+            for route in tqdm(all_succ_dict_routes)
+        ]
+        return rxn_with_condition
+
+    def _predict_rxn_attribute_for_one_route(
+        self,
+        dict_route,
+        rxn_attributes=[
+            "pred_condition",
+            "organic_enzyme_rxn_classification",
+            "enzyme_assign",
+        ],
+    ):
+
+        def meta_dict_to_json(meta_dict):
+            new_meta_dict = defaultdict(dict)
+            for meta in meta_dict:
+                for k in meta_dict[meta]:
+                    new_meta_dict[meta][k] = meta_dict[meta][k].to_json()
+            return new_meta_dict
+
+        rxn_attributes_dict = defaultdict(dict)
+        node_queue = Queue()
+
+        node_queue.put(dict_route)
+        while not node_queue.empty():
+            mol_node = node_queue.get()
+            assert mol_node["type"] == "mol"
+            if "children" not in mol_node:
+                continue
+            assert len(mol_node["children"]) == 1
+            reaction_node = mol_node["children"][0]
+            reactants = []
+            for c_mol_node in reaction_node["children"]:
+                reactants.append(c_mol_node["smiles"])
+                node_queue.put(c_mol_node)
+            reactants = ".".join(reactants)
+            rxn_smiles = "{}>>{}".format(reactants, mol_node["smiles"])
+            reaction_node["rxn_smiles"] = rxn_smiles
+
+            for attribute in rxn_attributes:
+                if attribute == "pred_condition":
+
+                    if self.condition_predictor.model_name == "rcr":
+                        context_combos, context_combo_scores = self.condition_predictor(
+                            rxn_smiles,
+                            self.condition_config["topk"],
+                            return_scores=True,
+                        )
+                        condition_df = pd.DataFrame(context_combos)
+                        condition_df.columns = [
+                            "Temperature",
+                            "Solvent",
+                            "Reagent",
+                            "Catalyst",
+                            "null1",
+                            "null2",
+                        ]
+                        condition_df["Score"] = [
+                            f"{num:.4f}" for num in context_combo_scores
+                        ]
+                    elif self.condition_predictor.model_name == "parrot":
+                        condition_df = self.condition_predictor(
+                            rxn_smiles, self.condition_config["topk"]
+                        )
+
+                    rxn_attributes_dict[rxn_smiles]["condition"] = condition_df
+
+                elif attribute == "organic_enzyme_rxn_classification":
+                    _, organic_enzyme_rxn_confidence, organic_enzyme_rxn_names = (
+                        self.organic_enzyme_rxn_classifer.predict(
+                            [rxn_smiles], batch_size=32
+                        )
+                    )
+                    rxn_attributes_dict[rxn_smiles][
+                        "organic_enzyme_rxn_classification"
+                    ] = pd.DataFrame(
+                        {
+                            "Reaction Type": [organic_enzyme_rxn_names[0]],
+                            "Confidence": [organic_enzyme_rxn_confidence[0]],
+                        }
+                    )
+
+                elif attribute == "enzyme_assign":
+                    _, ecnumber_confidence, ecnumbers = (
+                        self.enzyme_rxn_classifer.predict(
+                            [rxn_smiles],
+                            batch_size=32,
+                            topk=self.enzyme_rxn_classifier_config["topk"],
+                        )
+                    )
+                    rxn_attributes_dict[rxn_smiles]["enzyme_assign"] = pd.DataFrame(
+                        {
+                            "Ranks": [f"Top-{k+1}" for k in range(len(ecnumbers[0]))],
+                            "EC Number": [ec for ec in ecnumbers[0]],
+                            "Confidence": [conf for conf in ecnumber_confidence[0]],
+                        }
+                    )
+                else:
+                    raise ValueError
+
+            reaction_node["rxn_attribute"] = meta_dict_to_json(rxn_attributes_dict)[
+                rxn_smiles
+            ]
+
+        return rxn_attributes_dict
+
+    def predict_rxn_attributes(self):
+        assert self.result
+        all_succ_routes = self.result["all_succ_routes"]
+        all_succ_dict_routes = [route.dict_route for route in all_succ_routes]
+
+        rxn_attributes_dicts = [
+            self._predict_rxn_attribute_for_one_route(
+                route, rxn_attributes=self.config["rxn_attributes"]
+            )
+            for route in tqdm(all_succ_dict_routes, disable=True)
+        ]
+
+        return rxn_attributes_dicts
+
+    def download_enzyme_pdb_by_ec_and_pred_active_site(self, ec_number, rxn_smiles):
+        structure_htmls = []
+        active_data_list = []
+        ec_list = []
+        alphafolddb_id_list = []
+        uniprot_df = self.uniprot_parser.query_enzyme_pdb_by_ec(
+            ec_number=ec_number, size=1
+        )
+        if uniprot_df is not None:
+            for alphafolddb_id, ec, pdb_fpath in zip(
+                uniprot_df["AlphaFoldDB"].tolist(),
+                uniprot_df["EC number"].tolist(),
+                uniprot_df["pdb_fpath"].tolist(),
+            ):
+                pred_active_site_labels = self.easifa_annotator.inference(
+                    rxn=rxn_smiles, enzyme_structure_path=pdb_fpath
+                )
+                structure_html, active_data = get_structure_html_and_active_data(
+                    enzyme_structure_path=pdb_fpath,
+                    site_labels=pred_active_site_labels,
+                    view_size=(600, 600),
+                )
+                structure_htmls.append(structure_html)
+
+                active_data_df = pd.DataFrame(
+                    active_data,
+                    columns=["Residue Index", "Residue Name", "Color", "Active Type"],
+                )
+
+
+                active_data_list.append(active_data_df)
+                ec_list.append(ec)
+                alphafolddb_id_list.append(alphafolddb_id)
+
+            _results = list(
+                zip(
+                    list(range(len(structure_htmls))),
+                    structure_htmls,
+                    active_data_list,
+                    ec_list,
+                    alphafolddb_id_list,
+                )
+            )
+            return _results
+        else:
+            return
+
+    def _calculate_rxns_steps(self, succ_routes):
+        return [max_reaction_depth(route.route_to_dict()) for route in succ_routes]
+    
+    def _depth_based_ranker(self, all_succ_routes):
+        all_succ_routes_depth = self._calculate_rxns_steps(all_succ_routes)
+
+        all_succ_routes_depth = np.array(all_succ_routes_depth)
+        sorted_indices = np.argsort(all_succ_routes_depth)
+        sorted_all_succ_routes = np.array(all_succ_routes)[sorted_indices].tolist()
+        return sorted_all_succ_routes
+
+    def _pathway_rank(self, all_succ_routes):
+        if not hasattr(self, "pathway_ranker_name"):
+            return self._depth_based_ranker(all_succ_routes)
+        
+        if self.pathway_ranker_name == 'depth_based_ranker':
+            return self._depth_based_ranker(all_succ_routes)
+
+        elif self.pathway_ranker_name == 'tree_lstm_ranker':
+            try:
+                all_succ_dict_routes = [
+                        route.dict_route for route in all_succ_routes
+                    ]
+                all_succ_routes_scores, _ = self.pathway_ranker.predict_from_list(all_succ_dict_routes)
+                all_succ_routes_scores = np.array(all_succ_routes_scores)
+                sorted_indices = np.argsort(all_succ_routes_scores)[::-1]
+                sorted_all_succ_routes = np.array(all_succ_routes)[sorted_indices].tolist()
+            except:
+                print('Warning tree lstm ranker not available, using depth-based ranker!')
+                sorted_all_succ_routes = self._depth_based_ranker(all_succ_routes)
+            return sorted_all_succ_routes
+
+
+    def get_planning_tools(self):
+        """Return a persistent framework-neutral toolkit after preparation."""
+        from route_planner.planning_tools import PlanningToolRegistry
+
+        toolkit = getattr(self, "_agent_toolkit", None)
+        if toolkit is None:
+            toolkit = PlanningToolRegistry(self)
+            self._agent_toolkit = toolkit
+        return toolkit
+
+    def invoke_planning_tool(self, name, payload):
+        """Invoke one registered local tool by name."""
+        return self.get_planning_tools().invoke(name, payload)
+
+    def plan_route(self, target_mol):
+
+        t0 = time.time()
+        succ, msg = self.plan_handle(target_mol)
+        self.last_search_metadata = dict(
+            getattr(self.plan_handle, "last_metadata", {}))
+
+        if succ:
+            all_succ_routes = msg[2]
+            sorted_all_succ_routes = self._pathway_rank(all_succ_routes)
+            self.result = {
+                "succ": succ,
+                "time": time.time() - t0,
+                "iter": msg[1],
+                "routes": msg[0],
+                "dict_routes": msg[0].route_to_dict(),
+                "route_lens": msg[0].length,
+                "all_succ_routes": sorted_all_succ_routes,
+                "all_succ_dict_routes": [
+                    route.dict_route for route in sorted_all_succ_routes
+                ],
+                "first_succ_time": msg[3],
+                "search_enhancements": self.last_search_metadata,
+            }
+            return self.result
+
+        else:
+            logging.info(
+                "Synthesis path for %s not found. Please try increasing "
+                "the number of iterations." % target_mol
+            )
+            self.result = None
+            return self.result
+
+
+class RetrosynthesisNotebook:
+
+    def __init__(self, configfile) -> None:
+        configure_logging()
+
+        self.config = yaml.load(open(configfile, "r"), Loader=yaml.FullLoader)
+        self.planner = None
+        self.results = None
+        self._input = dict()
+        self._output = dict()
+        self._buttons = dict()
+        self.setup()
+
+    def setup(self):
+        self._create_input_widgets()
+        self._create_search_widgets()
+        self._create_route_widgets()
+        self._create_enzyme_widgets()
+
+    def _create_input_widgets(self):
+        self._input["smiles"] = Text(
+            description="SMILES",
+            continuous_update=False,
+            layout={
+                "width": "99%",
+
+            },
+        )
+        self._input["smiles"].observe(self._show_mol, names="value")
+        display(self._input["smiles"])
+        self._output["smiles"] = Output(
+            layout={"border": "1px solid silver", "width": "50%", "height": "180px"}
+        )
+        self._input["keep_search"] = widgets.Checkbox(
+            value=self.config["keep_search"],
+            description="Keep search after solved one route",
+            layout={
+                "width": "99%",
+                "overflow": "auto",
+            },
+        )
+        self._input["use_filter"] = widgets.Checkbox(
+            value=self.config["use_filter"],
+            description="Use reaction plausibility evaluator",
+            layout={"width": "auto", "description_width": "initial"},
+        )
+        self._input["use_depth_value_fn"] = widgets.Checkbox(
+            value=self.config["use_depth_value_fn"],
+            description="Use guiding function",
+        )
+        self._input["pred_condition"] = widgets.Checkbox(
+            value=self.config["pred_condition"],
+            description="Predict reaction condition",
+        )
+        self._input["organic_enzyme_rxn_classification"] = widgets.Checkbox(
+            value=self.config["organic_enzyme_rxn_classification"],
+            description="Identify enzymatic reactions",
+        )
+
+        self._input["enzyme_assign"] = widgets.Checkbox(
+            value=self.config["enzyme_assign"],
+            description="Recommend enzymes",
+            layout={"width": "auto", "description_width": "initial"},
+        )
+
+        display(
+            HBox(
+                [
+                    self._output["smiles"],
+                    VBox(
+                        [
+                            self._input["keep_search"],
+                            self._input["use_filter"],
+                            self._input["use_depth_value_fn"],
+                            self._input["pred_condition"],
+                            self._input["organic_enzyme_rxn_classification"],
+                            self._input["enzyme_assign"],
+                        ]
+                    ),
+                ]
+            )
+        )
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+        init_value_stocks = (
+            [list(self.config["stocks"].keys())[0]] if self.config["stocks"] else []
+        )
+
+
+        self._input["stocks"] = SelectMultiple(
+            options=list(self.config["stocks"].keys()),
+            value=init_value_stocks,
+            description="Select Stocks:",
+            style={"description_width": "initial"},
+
+            rows=6,
+            layout={
+                "width": "99%",
+                "overflow": "auto",
+            },
+        )
+
+        all_model_names = []
+        for model_type in self.config["one_step_model_configs"]:
+            for model_subname in self.config["one_step_model_configs"][model_type]:
+                all_model_names.append(f"{model_type}.{model_subname}")
+
+        init_value_one_step = [all_model_names[0]] if all_model_names else []
+
+        self._input["one_step"] = SelectMultiple(
+            options=all_model_names,
+            value=init_value_one_step,
+            description="One Step Model:",
+            style={"description_width": "initial"},
+
+            rows=6,
+            layout={
+                "width": "99%",
+                "overflow": "auto",
+            },
+        )
+        max_iter_box = self._make_slider_input("iterations", "Max Iterations", 10, 2000)
+        self._input["iterations"].value = self.config["iterations"]
+
+        max_search_depth = self._make_slider_input(
+            "max_depth", "Max Search Depth", 3, 10
+        )
+        self._input["max_depth"].value = self.config["max_depth"]
+
+        hbox = HBox(
+            [
+                self._input["stocks"],
+                self._input["one_step"],
+            ],
+        )
+
+        vbox = VBox(
+            [
+                hbox,
+                max_iter_box,
+                max_search_depth,
+            ]
+        )
+
+
+
+
+        display(vbox)
+
+    def _create_search_widgets(self) -> None:
+        self._buttons["execute"] = Button(
+            description="Run Search",
+            layout={"width": "auto", "description_width": "initial"},
+        )
+        self._buttons["execute"].on_click(self._on_exec_button_clicked)
+        display(
+            HBox(
+                [self._buttons["execute"]],
+                layout={
+                    "display": "flex",
+                    "justify_content": "center",
+                    "align_items": "center",
+                },
+            )
+        )
+        self._output["tree_search"] = widgets.Output(
+            layout={
+                "border": "1px solid silver",
+                "width": "99%",
+                "height": "320px",
+                "overflow": "auto",
+            }
+        )
+        display(self._output["tree_search"])
+
+    def _create_route_widgets(self) -> None:
+        self._buttons["show_routes"] = Button(description="Show Reactions")
+        self._buttons["show_routes"].on_click(self._on_display_route_button_clicked)
+        self._input["route"] = Dropdown(
+            options=[],
+            description="Routes: ",
+        )
+        self._input["route"].observe(self._on_change_route_option)
+        display(
+            HBox(
+                [
+                    self._buttons["show_routes"],
+                    self._input["route"],
+                ],
+                layout={
+                    "display": "flex",
+                    "justify_content": "center",
+                    "align_items": "center",
+                },
+            )
+        )
+
+        self._output["routes"] = widgets.Output(
+            layout={"border": "1px solid silver", "width": "99%", "min_height": "320px"}
+        )
+        display(self._output["routes"])
+
+    def _create_enzyme_widgets(self):
+        self._buttons["show_enzyme"] = Button(
+            description="Download Enzyme and Show Active Site",
+            layout={"width": "auto", "description_width": "initial"},
+        )
+
+        self._buttons["show_enzyme"].on_click(self._one_display_enzyme_button_clicked)
+        display(
+            HBox(
+                [
+                    self._buttons["show_enzyme"],
+                ],
+                layout={
+                    "display": "flex",
+                    "justify_content": "center",
+                    "align_items": "center",
+                },
+            )
+        )
+        self._output["enzyme"] = widgets.Output(
+            layout={"border": "1px solid silver", "width": "99%"}
+        )
+        display(self._output["enzyme"])
+
+    def _on_exec_button_clicked(self, _):
+        self._toggle_button(False)
+        self._search_results()
+        self._toggle_button(True)
+
+    def _on_change_route_option(self, change):
+        if change["name"] != "index":
+            return
+        self._show_route(self._input["route"].index)
+
+    def _on_display_route_button_clicked(self, _):
+        self._toggle_button(False)
+        self._input["route"].options = [
+
+            f"Option {i}"
+            for i, _ in enumerate(self.results["all_succ_routes"], 1)
+        ]
+        self._show_route(0)
+        self._toggle_button(True)
+
+    def _one_display_enzyme_button_clicked(self, _):
+        self._toggle_button(False)
+        self._download_enzyme_and_predict_active_sites()
+        self._toggle_button(True)
+        pass
+
+    def _download_enzyme_and_predict_active_sites(self):
+        if not hasattr(self, "showed_index"):
+            self.showed_index = 0
+        self._output["enzyme"].clear_output()
+        with self._output["enzyme"]:
+
+            rxn_attributes_items = list(
+                self.route_with_attributes[self.showed_index].items()
+            )
+            rxn_attributes_items.reverse()
+            for j, (rxn, _) in enumerate(rxn_attributes_items):
+                display(HTML("<H3>Step {}".format(j + 1)))
+                display(AllChem.ReactionFromSmarts(rxn, useSmiles=True))
+                if "organic_enzyme_rxn_classification" in self.config["rxn_attributes"]:
+                    Reaction_type_df = self.route_with_attributes[self.showed_index][
+                        rxn
+                    ]["organic_enzyme_rxn_classification"]
+                    if (
+                        "enzyme_assign" in self.config["rxn_attributes"]
+                    ) and Reaction_type_df["Reaction Type"].tolist()[
+                        0
+                    ] == "Enzymatic Reaction":
+                        Enzyme_type_df = self.route_with_attributes[self.showed_index][
+                            rxn
+                        ]["enzyme_assign"]
+                        for ec in Enzyme_type_df["EC Number"].tolist():
+                            display(HTML("<H4>Enzyme"))
+                            display(HTML("<H4>EC number: {}".format(ec)))
+                            enzyme_active_site_results = self.planner.download_enzyme_pdb_by_ec_and_pred_active_site(
+                                ec_number=ec, rxn_smiles=rxn
+                            )
+                            if enzyme_active_site_results:
+                                for (
+                                    idx,
+                                    structure_html,
+                                    active_data_df,
+                                    _,
+                                    alphafolddb_id,
+                                ) in enzyme_active_site_results:
+                                    display(
+                                        HTML(
+                                            "<H4>UniProt ID: {}".format(alphafolddb_id)
+                                        )
+                                    )
+                                    display(HTML(structure_html))
+                                    display(
+                                        HTML(
+                                            f"<H4>Detailed active sites for {alphafolddb_id}"
+                                        )
+                                    )
+
+                                    html_table_head = (
+                                        "<thead><tr>"
+                                        + "".join(
+                                            [
+                                                f'<th style="text-align: center;">{col}</th>'
+                                                for col in active_data_df[
+                                                    [
+                                                        "Residue Index",
+                                                        "Residue Name",
+                                                        "Active Type",
+                                                    ]
+                                                ].columns
+                                            ]
+                                        )
+                                        + "</tr></thead>"
+                                    )
+                                    html_rows = []
+                                    for _, row in active_data_df.iterrows():
+                                        html_rows.append(
+                                            f"<tr><td style='text-align: center;'>{row['Residue Index']}</td><td style='text-align: center;'>{row['Residue Name']}</td><td style='text-align: center; color: {row['Color']};'>{row['Active Type']}</td></tr>"
+                                        )
+                                    html_table = f"<table>{html_table_head}<tbody>{''.join(html_rows)}</tbody></table>"
+                                    display(HTML(html_table))
+
+                    else:
+                        display(HTML("<H4>It's not an enzymatic reaction"))
+
+    def _show_route(self, index):
+
+        self.showed_index = index
+
+        if (
+            index is None
+            or self.results["all_succ_routes"] is None
+            or index >= len(self.results["all_succ_routes"])
+        ):
+            return
+        status = "Search Succeeded" if self.results["succ"] else "Search Failed"
+        self._output["routes"].clear_output()
+        with self._output["routes"]:
+            display(HTML("<H2>%s" % status))
+            display(HTML("<H2>Synthesis Route"))
+            display(self.route_images[index])
+            rxn_attributes_items = list(self.route_with_attributes[index].items())
+            rxn_attributes_items.reverse()
+            display(HTML("<H2>Reaction step by step"))
+
+            for j, (rxn, _) in enumerate(rxn_attributes_items):
+                display(HTML("<H3>Step {}".format(j + 1)))
+                display(AllChem.ReactionFromSmarts(rxn, useSmiles=True))
+                if "pred_condition" in self.config["rxn_attributes"]:
+                    condition_df = self.route_with_attributes[index][rxn]["condition"]
+                    display(HTML("<H4>Predicted Conditions:"))
+                    condition_df["Ranks"] = [
+                        f"Top-{k + 1}" for k in range(len(condition_df))
+                    ]
+                    condition_to_show = [
+                        "Ranks",
+                        "Temperature",
+                        "Solvent",
+                        "Reagent",
+                        "Catalyst",
+                        "Score",
+                    ]
+
+                    display(
+                        HTML(f"{condition_df[condition_to_show].to_html(index=False)}")
+                    )
+                if "organic_enzyme_rxn_classification" in self.config["rxn_attributes"]:
+                    Reaction_type_df = self.route_with_attributes[index][rxn][
+                        "organic_enzyme_rxn_classification"
+                    ]
+                    display(HTML("<H4>Predicted Reaction Type:"))
+                    display(HTML(f"{Reaction_type_df.to_html(index=False)}"))
+
+                    if (
+                        "enzyme_assign" in self.config["rxn_attributes"]
+                    ) and Reaction_type_df["Reaction Type"].tolist()[
+                        0
+                    ] == "Enzymatic Reaction":
+                        Enzyme_type_df = self.route_with_attributes[index][rxn][
+                            "enzyme_assign"
+                        ]
+                        display(HTML("<H4>Enzyme Reaction Type:"))
+                        display(HTML(f"{Enzyme_type_df.to_html(index=False)}"))
+
+
+
+    def _toggle_button(self, on_) -> None:
+        for button in self._buttons.values():
+            button.disabled = not on_
+
+    def _search_results(self):
+        self._output["tree_search"].clear_output()
+        update_config = {
+            "iterations": self._input["iterations"].value,
+            "keep_search": self._input["keep_search"].value,
+            "use_filter": self._input["use_filter"].value,
+            "use_depth_value_fn": self._input["use_depth_value_fn"].value,
+            "pred_condition": self._input["pred_condition"].value,
+            "organic_enzyme_rxn_classification": self._input[
+                "organic_enzyme_rxn_classification"
+            ].value,
+            "enzyme_assign": self._input["enzyme_assign"].value,
+        }
+        self.config.update(update_config)
+        self.planner = RetrosynthesisPlanner(self.config)
+        with self._output["tree_search"]:
+
+
+            for k, v in update_config.items():
+                logging.info(f"{k}:{v}")
+            selected_stocks = self._input["stocks"].value[0]
+            one_step_model = self._input["one_step"].value
+            self.planner.select_stock(selected_stocks)
+            self.planner.select_precursor_predictors(one_step_model)
+            self.planner.initialize_search()
+            smiles = self._input["smiles"].value
+            can_smiles = canonicalize_smiles(smiles)
+            logging.info(f"Input Smiles: {smiles}\nCanonical Smiles: {can_smiles}")
+            self.results = self.planner.plan_route(can_smiles)
+            if not self.results:
+                return
+            logging.info(
+                "{} routes were found!".format(len(self.results["all_succ_routes"]))
+            )
+
+
+
+            if self.config["rxn_attributes"]:
+                logging.info("Prediting reaction condition...")
+                self.route_with_attributes = self.planner.predict_rxn_attributes()
+
+            logging.info("Visualizing routes...")
+            self.viz_routes()
+
+
+
+    def _show_mol(self, change) -> None:
+        self._output["smiles"].clear_output()
+        with self._output["smiles"]:
+            mol = Chem.MolFromSmiles(change["new"])
+            display(mol)
+
+    def _make_slider_input(self, label, description, min_val, max_val) -> HBox:
+        label_widget = Label(description)
+        slider = widgets.IntSlider(
+            continuous_update=True,
+            min=min_val,
+            max=max_val,
+            readout=False,
+            layout={
+                "width": "70%",
+                "overflow": "auto",
+            },
+        )
+        self._input[label] = IntText(continuous_update=True, layout={"width": "80px"})
+        widgets.link((self._input[label], "value"), (slider, "value"))
+        return HBox([label_widget, slider, self._input[label]])
+
+    def viz_routes(self):
+        if self.results == None:
+            self.route_images = []
+            return self.route_images
+        all_succ_routes = self.results["all_succ_routes"]
+        self.route_images = []
+        for route in tqdm(all_succ_routes):
+            route_cls_viz = build_route_diagram(route)
+            route_img = route_cls_viz.viz_graph_route()
+            self.route_images.append(route_img.to_image())
+        return self.route_images
+
+
+if __name__ == "__main__":
+
+    smiles = "c2ccc(C1CCCCCC1)cc2"
+
+    configure_logging()
+    config_path = Path(__file__).resolve().parents[1] / "configs" / "planner" / "route_planning.yaml"
+    config = yaml.load(open(config_path, "r"), Loader=yaml.FullLoader)
+    print(config)
+    planner = RetrosynthesisPlanner(config)
+    planner.select_stock("BioNav-stock")
+    planner.select_precursor_predictors(
+        [
+            "template_relevance.reaxys",
+
+            "template_relevance.pistachio",
+            "sequence_ensemble_models.bionav_one_step",
+        ]
+    )
+    planner.select_condition_predictor("rcr")
+
+    planner.initialize_search()
+    result = planner.plan_route(smiles)
+    print(result)
+
+
+
+    route_with_rxn_attributes = planner.predict_rxn_attributes()
+    print(route_with_rxn_attributes)
+
+    for route_attributes in route_with_rxn_attributes:
+        for rxn_smiles, rxn_attributes in route_attributes.items():
+            enzyme_assign_df = rxn_attributes["enzyme_assign"]
+            top1_ec = enzyme_assign_df["EC Number"].tolist()[0]
+            planner.download_enzyme_pdb_by_ec_and_pred_active_site(
+                ec_number=top1_ec, rxn_smiles=rxn_smiles
+            )
+
+            pass
+
+
+
+
+
+
+
+
+
+
+
+
+
